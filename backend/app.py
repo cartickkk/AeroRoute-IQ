@@ -1,6 +1,14 @@
 """
 AeroRoute IQ - Flask API Server
 """
+import os
+import sys
+
+# Ensure backend directory is in sys.path for Vercel serverless execution
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+if CURRENT_DIR not in sys.path:
+    sys.path.insert(0, CURRENT_DIR)
+
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from aqi_engine import generate_route_corridors
@@ -13,10 +21,14 @@ CORS(app)
 @app.route("/api/status", methods=["GET"])
 def get_status():
     """Returns real-time aggregated city pollution metrics."""
-    hotspots = get_all_hotspots()
+    city = request.args.get("city", "bhopal").lower()
+    hotspots = get_all_hotspots(city)
+    default_aqi = 186 if city == "mumbai" else 218
+    default_pm = 142 if city == "mumbai" else 168
     return jsonify({
-        "cityAqi": 218,
-        "peakPm25": 168,
+        "city": city,
+        "cityAqi": default_aqi,
+        "peakPm25": default_pm,
         "activeHotspots": len(hotspots),
         "status": "Severely Degraded"
     }), 200
@@ -24,7 +36,8 @@ def get_status():
 @app.route("/api/hotspots", methods=["GET"])
 def get_hotspots():
     """Returns current active emission hotspots."""
-    return jsonify({"hotspots": get_all_hotspots()}), 200
+    city = request.args.get("city", None)
+    return jsonify({"hotspots": get_all_hotspots(city)}), 200
 
 @app.route("/api/route", methods=["POST"])
 def compute_route():

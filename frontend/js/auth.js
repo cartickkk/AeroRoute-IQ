@@ -8,6 +8,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const togglePassBtn = document.getElementById('togglePasswordBtn');
   const submitBtn = document.getElementById('btnLoginSubmit');
   const googleBtn = document.getElementById('btnGoogleAuth');
+  const demoBtn = document.getElementById('btnDemoBypass');
   const alertBox = document.getElementById('authAlert');
   const toggleModeLink = document.getElementById('toggleModeLink');
   const heading = document.querySelector('.auth-heading');
@@ -24,7 +25,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const passwordLabel = document.getElementById('passwordLabel');
 
   function getClient() {
-    return window.supabaseClient || window.supabase || null;
+    return window.supabaseClient || null;
   }
 
   function showAlert(msg, isError = true) {
@@ -40,64 +41,29 @@ document.addEventListener('DOMContentLoaded', async () => {
     alertBox.classList.add('hidden');
   }
 
-  // Production-safe URL navigation helper
   function getDashboardUrl() {
-    return `${window.location.origin}/index.html`;
+    return 'index.html';
   }
 
   function getLoginUrl() {
-    return `${window.location.origin}/login.html`;
+    return window.location.origin && window.location.origin !== 'null'
+      ? `${window.location.origin}/login.html`
+      : 'login.html';
   }
 
-  const client = getClient();
-
-  // 1. Password Recovery listener
-  if (client && client.auth) {
-    client.auth.onAuthStateChange(async (event, session) => {
-      if (event === 'PASSWORD_RECOVERY') {
-        isResetMode = true;
-
-        if (heading) heading.textContent = 'Set New Password';
-        if (submitBtn) {
-          submitBtn.textContent = 'Update Password';
-          submitBtn.style.display = 'block';
-        }
-
-        if (groupEmail) groupEmail.style.display = 'none';
-        if (groupAux) groupAux.style.display = 'none';
-        if (groupDivider) groupDivider.style.display = 'none';
-        if (groupGoogle) groupGoogle.style.display = 'none';
-        if (groupFooter) groupFooter.style.display = 'none';
-
-        if (groupPassword) groupPassword.style.display = 'block';
-        if (passwordLabel) passwordLabel.textContent = 'Enter New Password';
-
-        if (emailInput) emailInput.removeAttribute('required');
-        if (passwordInput) {
-          passwordInput.value = '';
-          passwordInput.placeholder = 'Enter at least 6 characters';
-          passwordInput.focus();
-        }
-
-        showAlert('Enter your new password below.', false);
-      }
+  // 1. Attach Instant Judge / Offline Demo Bypass FIRST (never blocked by network)
+  if (demoBtn) {
+    demoBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      sessionStorage.setItem('aeroroute_demo_mode', 'true');
+      window.location.href = getDashboardUrl();
     });
+  }
 
-    // Auto-redirect to dashboard ONLY if user already has an active session and is NOT resetting
-    const hash = window.location.hash || '';
-    const isRecoveryHash = hash.includes('type=recovery');
-
-    if (!isRecoveryHash) {
-      try {
-        const { data: { session } } = await client.auth.getSession();
-        if (session) {
-          window.location.replace(getDashboardUrl());
-          return;
-        }
-      } catch (e) {
-        console.warn('Session check bypassed:', e);
-      }
-    }
+  // If Judge / Offline Demo Mode is already active, proceed directly
+  if (sessionStorage.getItem('aeroroute_demo_mode') === 'true') {
+    window.location.replace(getDashboardUrl());
+    return;
   }
 
   // 2. Password visibility toggle
@@ -149,7 +115,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       const activeClient = getClient();
       if (!activeClient || !activeClient.auth) {
-        showAlert('Supabase client failed to initialize. Check your connection.');
+        showAlert('Supabase is unreachable. Click "Enter Judge / Offline Demo Mode" below.');
         return;
       }
 
@@ -176,12 +142,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       const activeClient = getClient();
       if (!activeClient || !activeClient.auth) {
-        showAlert('Supabase client failed to initialize.');
+        showAlert('Supabase is unreachable. Click "Enter Judge / Offline Demo Mode" below.');
         return;
       }
 
       const password = passwordInput ? passwordInput.value : '';
-
       submitBtn.disabled = true;
 
       try {
@@ -221,7 +186,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           }
         }
       } catch (err) {
-        showAlert(err.message || 'Authentication error.');
+        showAlert(err.message || 'Authentication failed. Try Judge / Offline Demo Mode below.');
       } finally {
         submitBtn.disabled = false;
         if (!isResetMode) {
@@ -237,7 +202,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       e.preventDefault();
       const activeClient = getClient();
       if (!activeClient || !activeClient.auth) {
-        showAlert('Supabase client failed to initialize.');
+        showAlert('Supabase is unreachable. Click "Enter Judge / Offline Demo Mode" below.');
         return;
       }
 
@@ -253,5 +218,54 @@ document.addEventListener('DOMContentLoaded', async () => {
         googleBtn.disabled = false;
       }
     });
+  }
+
+  // 7. Supabase Session & Password Recovery Check (runs after all UI buttons are wired)
+  const client = getClient();
+  if (client && client.auth) {
+    client.auth.onAuthStateChange(async (event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        isResetMode = true;
+
+        if (heading) heading.textContent = 'Set New Password';
+        if (submitBtn) {
+          submitBtn.textContent = 'Update Password';
+          submitBtn.style.display = 'block';
+        }
+
+        if (groupEmail) groupEmail.style.display = 'none';
+        if (groupAux) groupAux.style.display = 'none';
+        if (groupDivider) groupDivider.style.display = 'none';
+        if (groupGoogle) groupGoogle.style.display = 'none';
+        if (groupFooter) groupFooter.style.display = 'none';
+
+        if (groupPassword) groupPassword.style.display = 'block';
+        if (passwordLabel) passwordLabel.textContent = 'Enter New Password';
+
+        if (emailInput) emailInput.removeAttribute('required');
+        if (passwordInput) {
+          passwordInput.value = '';
+          passwordInput.placeholder = 'Enter at least 6 characters';
+          passwordInput.focus();
+        }
+
+        showAlert('Enter your new password below.', false);
+      }
+    });
+
+    const hash = window.location.hash || '';
+    const isRecoveryHash = hash.includes('type=recovery');
+
+    if (!isRecoveryHash) {
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        if (session) {
+          window.location.replace(getDashboardUrl());
+          return;
+        }
+      } catch (e) {
+        console.warn('Session check bypassed:', e);
+      }
+    }
   }
 });

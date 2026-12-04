@@ -1,11 +1,36 @@
-// Auth Guard: Verify Supabase Session
+// Global Instant Logout Handler (never blocked by offline/Supabase network timeouts)
+window.handleOperatorLogout = function handleOperatorLogout() {
+  try {
+    sessionStorage.removeItem('aeroroute_demo_mode');
+    Object.keys(localStorage).forEach(key => {
+      if (key.startsWith('sb-') && key.endsWith('-auth-token')) {
+        localStorage.removeItem(key);
+      }
+    });
+  } catch (e) {
+    console.warn('Storage cleanup notice:', e);
+  }
+
+  const client = window.supabaseClient || window.supabase;
+  if (client && client.auth && typeof client.auth.signOut === 'function') {
+    Promise.resolve().then(() => client.auth.signOut({ scope: 'local' })).catch(() => {});
+  }
+
+  window.location.href = 'login.html';
+};
+
+// Auth Guard: Verify Supabase Session or Offline Judge Demo Mode
 async function checkAuthSession() {
+  if (sessionStorage.getItem('aeroroute_demo_mode') === 'true') {
+    return;
+  }
+
   const client = window.supabaseClient || window.supabase;
   if (client && client.auth) {
     try {
       const { data: { session } } = await client.auth.getSession();
       if (!session) {
-        window.location.replace(`${window.location.origin}/login.html`);
+        window.location.replace('login.html');
       }
     } catch (err) {
       console.warn('Auth guard verification bypassed:', err);
@@ -22,8 +47,81 @@ const RESPIRATION_MODES = {
 };
 
 let lastComputedRoutes = null;
+let liveWindTelemetry = null;
 
-// Compute and render the Respiration & Health Impact card
+function updateGeoJsonBadge(count) {
+  const badge = document.getElementById('geojsonStoreBadge');
+  if (badge) {
+    badge.textContent = `${count} GEOJSON`;
+  }
+}
+
+async function refreshCityTelemetry(cityKey) {
+  const cityCfg = window.CONFIG?.CITIES?.[cityKey] || window.CONFIG?.CITIES?.bhopal;
+  if (!cityCfg || typeof API === 'undefined' || !API.getLiveTelemetry) return;
+
+  try {
+    const telemetry = await API.getLiveTelemetry(cityCfg.center[0], cityCfg.center[1]);
+    if (telemetry) {
+      const cityAqiEl = document.getElementById('cityAqiDisplay');
+      const cityPmEl = document.getElementById('cityPmDisplay');
+      const hotspotEl = document.getElementById('hotspotCountDisplay');
+
+      if (cityAqiEl) {
+        cityAqiEl.className = `ribbon-val ${telemetry.statusClass}`;
+        cityAqiEl.innerText = `${telemetry.cityAqi} • ${telemetry.statusLabel}`;
+      }
+      if (cityPmEl) cityPmEl.innerText = `${telemetry.peakPm25} µg/m³`;
+      if (hotspotEl) hotspotEl.innerText = `${cityCfg.hotspots.length} Active (${telemetry.source})`;
+
+      liveWindTelemetry = telemetry.wind;
+      const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
+      if (typeof updateWindVector === 'function') {
+        updateWindVector(telemetry.wind, currentHr);
+      }
+    }
+  } catch (err) {
+    console.warn('Failed to load live telemetry metrics:', err);
+  }
+}
+
+async function applyCitySelection(cityKey) {
+  const cityCfg = window.CONFIG?.CITIES?.[cityKey];
+  if (!cityCfg) return;
+
+  window.CONFIG.ACTIVE_CITY = cityKey;
+  window.CONFIG.DEFAULT_CENTER = cityCfg.center;
+  window.CONFIG.DEFAULT_ZOOM = cityCfg.zoom;
+  window.CONFIG.INITIAL_HOTSPOTS = cityCfg.hotspots;
+  window.CONFIG.GREEN_BUFFERS = cityCfg.greenBuffers;
+
+  const originSelect = document.getElementById('originSelect');
+  const destSelect = document.getElementById('destSelect');
+
+  if (originSelect) {
+    originSelect.innerHTML = cityCfg.origins
+      .map(o => `<option value="${o.value}" ${o.value === cityCfg.defaultOrigin ? 'selected' : ''}>${o.label}</option>`)
+      .join('');
+  }
+  if (destSelect) {
+    destSelect.innerHTML = cityCfg.destinations
+      .map(d => `<option value="${d.value}" ${d.value === cityCfg.defaultDest ? 'selected' : ''}>${d.label}</option>`)
+      .join('');
+  }
+
+  const ecoTextEl = document.getElementById('ecoBufferSummaryText');
+  if (ecoTextEl && cityCfg.ecoSummary) {
+    ecoTextEl.innerHTML = cityCfg.ecoSummary;
+  }
+
+  const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
+  if (typeof switchMapCity === 'function') {
+    switchMapCity(cityKey, currentHr);
+  }
+
+  await refreshCityTelemetry(cityKey);
+}
+
 function updateHealthImpactCard(fastest, green, modeKey = 'pedestrian') {
   if (!fastest || !green) return;
   lastComputedRoutes = { fastest, green };
@@ -32,14 +130,12 @@ function updateHealthImpactCard(fastest, green, modeKey = 'pedestrian') {
   const ventRate = mode.ventilationLpm;
   const filter = mode.filterFactor;
 
-  // Derive PM2.5 (ug/m3) estimate from mean AQI
   const pmFastest = (fastest.meanAqi || 200) * 0.75;
   const pmGreen = (green.meanAqi || 100) * 0.75;
 
   const durationFastest = fastest.durationMin || 18;
   const durationGreen = green.durationMin || 21;
 
-  // Inhaled Dose (ug) = (ug/m3) * (L/min / 1000) * duration(min) * filterFactor
   const fastestDoseUg = (pmFastest * (ventRate / 1000) * durationFastest * filter).toFixed(1);
   const greenDoseUg = (pmGreen * (ventRate / 1000) * durationGreen * filter).toFixed(1);
 
@@ -48,7 +144,6 @@ function updateHealthImpactCard(fastest, green, modeKey = 'pedestrian') {
   const greenCigs = (greenDoseUg / 22).toFixed(1);
   const cigarettesSaved = (avertedUg / 22).toFixed(1);
 
-  // Update DOM Elements
   const ventEl = document.getElementById('ventilationRateVal');
   const avertedEl = document.getElementById('pmAvertedVal');
   const equivTextEl = document.getElementById('cigaretteEquivText');
@@ -74,42 +169,48 @@ function updateHealthImpactCard(fastest, green, modeKey = 'pedestrian') {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
-  // 1. Initialize Map
+  // 1. Initialize Map immediately
   if (typeof initMap === 'function') {
     initMap();
   }
 
-  // 2. Operator Logout
-  const btnLogout = document.getElementById('btnLogout');
-  if (btnLogout) {
-    btnLogout.addEventListener('click', async () => {
-      const client = window.supabaseClient || window.supabase;
-      if (client && client.auth) {
-        await client.auth.signOut();
-      }
-      window.location.replace(`${window.location.origin}/login.html`);
+  // 1b. Wire Organized Sidebar Workspace Tabs
+  const tabButtons = document.querySelectorAll('.tab-btn');
+  const tabPanes = document.querySelectorAll('.tab-pane');
+  tabButtons.forEach(btn => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.getAttribute('data-tab');
+      tabButtons.forEach(b => {
+        b.classList.remove('active');
+        b.setAttribute('aria-selected', 'false');
+      });
+      tabPanes.forEach(pane => pane.classList.remove('active'));
+
+      btn.classList.add('active');
+      btn.setAttribute('aria-selected', 'true');
+      const targetPane = document.getElementById(targetId);
+      if (targetPane) targetPane.classList.add('active');
+    });
+  });
+
+  // 2a. Multi-City Switcher
+  const citySelector = document.getElementById('citySelector');
+  if (citySelector) {
+    citySelector.addEventListener('change', async (e) => {
+      await applyCitySelection(e.target.value);
     });
   }
 
-  // 3. Load Ribbon Metrics
-  try {
-    if (typeof API !== 'undefined' && API.getCityStatus) {
-      const status = await API.getCityStatus();
-      if (status) {
-        const cityAqiEl = document.getElementById('cityAqiDisplay');
-        const cityPmEl = document.getElementById('cityPmDisplay');
-        const hotspotEl = document.getElementById('hotspotCountDisplay');
-
-        if (cityAqiEl) cityAqiEl.innerText = `${status.cityAqi} • Poor`;
-        if (cityPmEl) cityPmEl.innerText = `${status.peakPm25} µg/m³`;
-        if (hotspotEl) hotspotEl.innerText = `${status.activeHotspots} Active`;
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to load city status ribbon metrics:', err);
+  // 2b. Operator Logout
+  const btnLogout = document.getElementById('btnLogout');
+  if (btnLogout) {
+    btnLogout.addEventListener('click', (e) => {
+      e.preventDefault();
+      window.handleOperatorLogout();
+    });
   }
 
-  // 4. Commuter Mode Selector Change Listener
+  // 2c. Commuter Mode Selector Change Listener
   const modeSelector = document.getElementById('commuterMode');
   if (modeSelector) {
     modeSelector.addEventListener('change', (e) => {
@@ -120,19 +221,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // 5. Feature 2: Attach Click-to-Route Mode Button
+  // 2d. Click-to-Route Mode Button
   const btnToggleClick = document.getElementById('btnToggleClickRoute');
   if (btnToggleClick) {
     btnToggleClick.addEventListener('click', () => {
       if (typeof toggleClickToRoute === 'function') {
         toggleClickToRoute();
-      } else {
-        console.warn('toggleClickToRoute not defined in map.js');
       }
     });
   }
 
-  // 6. Compute Clean Route Button
+  // 2e. Compute Clean Route Button
   const btnCompute = document.getElementById('btnComputeRoutes');
   if (btnCompute) {
     btnCompute.addEventListener('click', async () => {
@@ -149,7 +248,6 @@ document.addEventListener('DOMContentLoaded', async () => {
           renderRoutes(result.fastest, result.green);
         }
 
-        // Update Standard Time & Mean AQI Metrics
         const fastestTimeEl = document.getElementById('fastestTime');
         const fastestAqiEl = document.getElementById('fastestAqi');
         const greenTimeEl = document.getElementById('greenTime');
@@ -160,9 +258,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (greenTimeEl) greenTimeEl.innerText = `${result.green.durationMin} min`;
         if (greenAqiEl) greenAqiEl.innerText = result.green.meanAqi;
 
-        // Update Biological Respiration & Health Impact
         updateHealthImpactCard(result.fastest, result.green, mode);
-
       } catch (err) {
         console.error('Route computation failed:', err);
       } finally {
@@ -172,24 +268,53 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // 7. Report Incident Button -> Dispatches to Make.com & Telegram
+  // 2f-1. Incident Pin on Map Button
+  const btnPickIncident = document.getElementById('btnPickIncidentLocation');
+  if (btnPickIncident) {
+    btnPickIncident.addEventListener('click', () => {
+      if (typeof toggleIncidentPinMode === 'function') {
+        toggleIncidentPinMode();
+      }
+    });
+  }
+
+  // 2f-2. Report Incident Button
   const btnReport = document.getElementById('btnReportIncident');
   if (btnReport) {
-    btnReport.addEventListener('click', async () => {
-      const activeMap = (typeof mapInstance !== 'undefined') ? mapInstance : ((typeof map !== 'undefined') ? map : null);
-      const center = (activeMap && typeof activeMap.getCenter === 'function') 
-        ? activeMap.getCenter() 
-        : { lat: 23.2599, lng: 77.4126 };
+    btnReport.addEventListener('click', async (e) => {
+      e.preventDefault();
+      const activeCity = window.CONFIG?.ACTIVE_CITY || 'bhopal';
+      const target = (typeof getTargetIncidentCoords === 'function')
+        ? getTargetIncidentCoords()
+        : { lat: CONFIG.DEFAULT_CENTER[0], lng: CONFIG.DEFAULT_CENTER[1] };
 
       const select = document.getElementById('incidentType');
-      const label = select ? select.options[select.selectedIndex].text : 'Open Municipal Waste Burning';
+      const rawType = select ? select.value : 'Open Municipal Waste Burning';
+      const theme = (typeof API !== 'undefined' && API.getIncidentTheme)
+        ? API.getIncidentTheme(rawType)
+        : { color: '#f97316', label: 'Orange Broadcast Zone' };
 
-      const locationStr = `${center.lat.toFixed(4)}° N, ${center.lng.toFixed(4)}° E`;
+      const locationStr = `${target.lat.toFixed(4)}° N, ${target.lng.toFixed(4)}° E (${activeCity.toUpperCase()})`;
       const timeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
 
       const originalText = btnReport.textContent;
       btnReport.disabled = true;
-      btnReport.textContent = 'Broadcasting Incident...';
+      btnReport.textContent = 'Deploying Color Zone & Alert...';
+
+      let savedResult = null;
+      if (typeof API !== 'undefined' && API.saveIncidentGeoJson) {
+        savedResult = await API.saveIncidentGeoJson(target.lat, target.lng, rawType, activeCity);
+        updateGeoJsonBadge(savedResult.collection.features.length);
+        if (typeof addIncidentGeoJsonFeature === 'function') {
+          addIncidentGeoJsonFeature(savedResult.feature, true);
+        }
+      } else if (typeof addIncidentMarker === 'function') {
+        addIncidentMarker(target, rawType);
+      }
+
+      if (typeof clearIncidentTargetPin === 'function') {
+        clearIncidentTargetPin();
+      }
 
       try {
         const webhookUrl = window.CONFIG?.MAKE_WEBHOOK_URL;
@@ -197,42 +322,32 @@ document.addEventListener('DOMContentLoaded', async () => {
           throw new Error('MAKE_WEBHOOK_URL not configured in config.js');
         }
 
-        // Automated dispatch to Make.com
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2500);
+
         const response = await fetch(webhookUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
-            incidentType: label,
+            incidentType: rawType,
+            broadcastZone: theme.label,
+            zoneColor: theme.color,
             location: locationStr,
-            timestamp: timeStr
+            timestamp: timeStr,
+            geojson: savedResult?.feature || null
           })
         });
+        clearTimeout(timeoutId);
 
         if (!response.ok) {
           throw new Error(`Webhook returned HTTP status ${response.status}`);
         }
 
-        // Render incident marker on map
-        if (typeof addIncidentMarker === 'function') {
-          addIncidentMarker(center, label);
-        } else if (typeof L !== 'undefined' && activeMap) {
-          L.circle([center.lat, center.lng], {
-            color: '#ef4444',
-            fillColor: '#ef4444',
-            fillOpacity: 0.45,
-            radius: 800
-          }).addTo(activeMap).bindPopup(`<b>⚠️ Reported:</b> ${label}`).openPopup();
-        }
-
-        alert(`🚨 Incident Broadcast Sent!\n\nHazard: ${label}\nLocation: ${locationStr}\n\nAutomated dispatch sent to Telegram channel.`);
+        alert(`🚨 Color-Coded Incident Broadcast Sent!\n\nHazard: ${rawType}\nZone Marker: ${theme.label}\nLocation: ${locationStr}\n\nAutomated dispatch sent to Telegram channel.`);
       } catch (err) {
-        console.error('Make.com Incident Dispatch Error:', err);
-        if (typeof addIncidentMarker === 'function') {
-          addIncidentMarker(center, label);
-        }
-        alert(`Incident registered locally as "${label}". (Webhook notice: ${err.message})`);
+        console.warn('Make.com Webhook notice:', err.message);
+        alert(`✅ Color-Coded Incident Zone Deployed!\n\nHazard: ${rawType}\nZone Marker: ${theme.label}\nLocation: ${locationStr}\nPersisted in Spatial GeoJSON Store.`);
       } finally {
         btnReport.disabled = false;
         btnReport.textContent = originalText;
@@ -240,38 +355,95 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // 8. Feature 4: Municipal Green Buffer Layer Toggle
+  // 2g. Export GeoJSON FeatureCollection Button
+  const btnExportGeoJson = document.getElementById('btnExportGeoJson');
+  if (btnExportGeoJson) {
+    btnExportGeoJson.addEventListener('click', () => {
+      if (typeof API === 'undefined' || !API.getLocalGeoJsonCollection) return;
+      const collection = API.getLocalGeoJsonCollection();
+      const blob = new Blob([JSON.stringify(collection, null, 2)], { type: 'application/geo+json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `aeroroute_incidents_${new Date().toISOString().slice(0, 10)}.geojson`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    });
+  }
+
+  // 2h. Clear Stored Incidents Button
+  const btnClearIncidents = document.getElementById('btnClearIncidents');
+  if (btnClearIncidents) {
+    btnClearIncidents.addEventListener('click', () => {
+      if (typeof API !== 'undefined' && API.clearStoredIncidents) {
+        API.clearStoredIncidents();
+      }
+      if (typeof clearIncidentMarkers === 'function') {
+        clearIncidentMarkers();
+      }
+      updateGeoJsonBadge(0);
+    });
+  }
+
+  // 2i. Municipal Green Buffer Layer Toggle
   const toggleBuffers = document.getElementById('toggleGreenBuffers');
   if (toggleBuffers) {
     toggleBuffers.addEventListener('change', (e) => {
       if (typeof renderGreenBuffers === 'function') {
         renderGreenBuffers(e.target.checked);
-      } else {
-        console.warn('renderGreenBuffers not defined in map.js');
       }
     });
   }
 
-  // 9. Feature 3: 3-Hour Forecast Slider with Vector Plume Dispersion
+  // 2j. Urban Planner Simulate New Eco-Buffer Buttons
+  const btnSimEco = document.getElementById('btnSimulateEcoBuffer');
+  if (btnSimEco) {
+    btnSimEco.addEventListener('click', () => {
+      if (typeof toggleEcoPlannerMode === 'function') {
+        toggleEcoPlannerMode();
+      }
+    });
+  }
+
+  const btnResetEco = document.getElementById('btnResetSimulatedBuffers');
+  if (btnResetEco) {
+    btnResetEco.addEventListener('click', () => {
+      if (typeof resetSimulatedEcoBuffers === 'function') {
+        resetSimulatedEcoBuffers();
+      }
+    });
+  }
+
+  // 2k. 3-Hour Forecast Slider with Live Vector Plume Dispersion
   const slider = document.getElementById('timeForecastSlider');
   const sliderLabel = document.getElementById('forecastHourLabel');
-  const windSpeedEl = document.getElementById('windSpeedDisplay');
 
   if (slider && sliderLabel) {
     slider.addEventListener('input', (e) => {
       const hr = parseInt(e.target.value);
       sliderLabel.innerText = hr === 0 ? 'Now (T+0)' : `T+${hr} Hours`;
 
-      // Update wind speed display dynamically with forecast hour
-      if (windSpeedEl) {
-        const dynamicWindSpeed = 14 + (hr * 3);
-        windSpeedEl.innerText = `${dynamicWindSpeed} km/h`;
-      }
-
-      // Call vector dispersion engine in map.js
-      if (window.CONFIG?.INITIAL_HOTSPOTS && typeof renderHotspots === 'function') {
-        renderHotspots(window.CONFIG.INITIAL_HOTSPOTS, hr);
+      if (typeof updateWindVector === 'function') {
+        updateWindVector(liveWindTelemetry, hr);
       }
     });
   }
+
+  // 3. Hydrate Persisted Spatial GeoJSON Incidents onto Map
+  try {
+    if (typeof API !== 'undefined' && API.loadStoredIncidentsGeoJson) {
+      const storedCollection = await API.loadStoredIncidentsGeoJson();
+      if (typeof renderIncidentGeoJsonLayer === 'function') {
+        renderIncidentGeoJsonLayer(storedCollection);
+      }
+      updateGeoJsonBadge(storedCollection.features.length);
+    }
+  } catch (err) {
+    console.warn('GeoJSON hydration notice:', err);
+  }
+
+  // 4. Load Live Weather & Air Quality Telemetry for initial city
+  await refreshCityTelemetry(window.CONFIG?.ACTIVE_CITY || 'bhopal');
 });

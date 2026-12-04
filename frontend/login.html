@@ -85,7 +85,7 @@
           <span>OR</span>
         </div>
 
-        <!-- Google OAuth -->
+        <!-- Google OAuth & Judge Offline Bypass -->
         <div id="groupGoogle">
           <button type="button" id="btnGoogleAuth" class="btn-auth-google">
             <svg class="google-icon" width="18" height="18" viewBox="0 0 24 24">
@@ -95,6 +95,16 @@
               <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.35 0 3.26 2.7 1.27 6.61l4.01 3.13c.95-2.84 3.6-4.99 6.72-4.99Z"/>
             </svg>
             Continue with Google
+          </button>
+
+          <button
+            type="button"
+            id="btnDemoBypass"
+            onclick="sessionStorage.setItem('aeroroute_demo_mode', 'true'); window.location.href='index.html';"
+            class="btn-auth-google"
+            style="margin-top: 10px; border-color: rgba(16, 185, 129, 0.35); color: #34d399; background: rgba(16, 185, 129, 0.08);"
+          >
+            ⚡ Enter Judge / Offline Demo Mode
           </button>
         </div>
       </form>

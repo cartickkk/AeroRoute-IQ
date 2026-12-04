@@ -24,18 +24,26 @@
       <header class="sidebar-header">
         <div class="brand">
           <div class="brand-icon">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
               <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
             </svg>
           </div>
           <div>
             <h1 class="brand-title">AeroRoute IQ</h1>
-            <span class="brand-tagline">Theme 2: Rising Urban AQI Mitigation</span>
+            <span class="brand-tagline">Urban AQI Mitigation Engine</span>
           </div>
         </div>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <div class="team-badge">Team AeroNova</div>
-          <button id="btnLogout" style="background: none; border: 1px solid rgba(244,63,94,0.3); color: #f43f5e; padding: 4px 8px; border-radius: 6px; font-size: 0.72rem; cursor: pointer; font-weight: 600;">
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <select id="citySelector" title="Switch City Mesh" style="background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); color: #34d399; padding: 5px 7px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; cursor: pointer; outline: none;">
+            <option value="bhopal" style="background:#0f151c; color:#f1f5f9;">📍 Bhopal</option>
+            <option value="mumbai" style="background:#0f151c; color:#f1f5f9;">📍 Mumbai (IITB)</option>
+          </select>
+          <button
+            type="button"
+            id="btnLogout"
+            onclick="if (typeof handleOperatorLogout === 'function') { handleOperatorLogout(); } else { sessionStorage.removeItem('aeroroute_demo_mode'); window.location.href='login.html'; }"
+            style="background: rgba(244,63,94,0.08); border: 1px solid rgba(244,63,94,0.3); color: #fb7185; padding: 5px 8px; border-radius: 6px; font-size: 0.72rem; cursor: pointer; font-weight: 600;"
+          >
             Logout
           </button>
         </div>
@@ -53,186 +61,220 @@
         </div>
         <div class="ribbon-item">
           <span class="ribbon-label">Hotspots</span>
-          <span class="ribbon-val warning" id="hotspotCountDisplay">4 Active</span>
+          <span class="ribbon-val warning" id="hotspotCountDisplay">8 Active</span>
         </div>
       </section>
 
-      <!-- Control Panels (Scrollable) -->
+      <!-- Organized Workspace Navigation Tabs -->
+      <nav class="sidebar-tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="tab-routing" role="tab" aria-selected="true">
+          🧭 Route & Exposure
+        </button>
+        <button type="button" class="tab-btn" data-tab="tab-planner" role="tab" aria-selected="false">
+          🛡️ Alerts & Eco-Planner
+        </button>
+      </nav>
+
+      <!-- Control Panels (Zero-Scroll Layout) -->
       <div class="sidebar-body">
         
-        <!-- Module 1: Clean Corridor Routing & Click-to-Route -->
-        <div class="panel-card">
-          <div class="panel-header" style="justify-content: space-between;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <span class="panel-icon">🧭</span>
-              <h3>Plan Clean Corridor</h3>
+        <!-- TAB 1: CLEAN CORRIDOR ROUTING & RESPIRATION EXPOSURE -->
+        <div id="tab-routing" class="tab-pane active">
+          <!-- Module 1: Clean Corridor Routing & Click-to-Route -->
+          <div class="panel-card">
+            <div class="panel-header" style="justify-content: space-between;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="panel-icon">🧭</span>
+                <h3>Plan Clean Corridor</h3>
+              </div>
+              <button type="button" id="btnToggleClickRoute" class="btn-click-route-toggle" style="background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); color: #34d399; padding: 4px 9px; border-radius: 6px; font-size: 0.72rem; cursor: pointer; font-weight: 700; transition: all 0.2s ease;">
+                📍 Click on Map
+              </button>
             </div>
-            <!-- Feature 2: Interactive Toggle Button -->
-            <button type="button" id="btnToggleClickRoute" class="btn-click-route-toggle" style="background: rgba(0, 242, 254, 0.12); border: 1px solid rgba(0, 242, 254, 0.35); color: #00f2fe; padding: 4px 9px; border-radius: 6px; font-size: 0.72rem; cursor: pointer; font-weight: 700; transition: all 0.2s ease;">
-              📍 Click on Map
+            
+            <div id="dropdownRoutingControls" class="form-row-2col">
+              <div class="form-group">
+                <label for="originSelect">Origin Node</label>
+                <select id="originSelect" class="form-input">
+                  <option value="bhopal_station">Bhopal Railway Station</option>
+                  <option value="mp_nagar">MP Nagar Zone-1</option>
+                  <option value="new_market">New Market Commercial Hub</option>
+                  <option value="arera_colony">Arera Colony E-8</option>
+                </select>
+              </div>
+
+              <div class="form-group">
+                <label for="destSelect">Destination Node</label>
+                <select id="destSelect" class="form-input">
+                  <option value="sirt_bhopal" selected>SIRT Campus, Ayodhya Bypass</option>
+                  <option value="bhopal_aiims">AIIMS Bhopal</option>
+                  <option value="van_vihar">Van Vihar Eco Buffer</option>
+                  <option value="bhel_industrial">BHEL Industrial Zone</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="clickRouteStatus" class="click-route-status" style="display: none; background: rgba(16, 185, 129, 0.1); border-left: 3px solid #10b981; padding: 9px 10px; border-radius: 6px; margin-bottom: 10px;">
+              <div style="font-size: 0.75rem; font-weight: 700; color: #34d399; margin-bottom: 2px;" id="clickRouteStep">
+                Step 1: Click Origin on Map
+              </div>
+              <div style="font-size: 0.7rem; color: #94a3b8;" id="clickRouteCoords">
+                Click anywhere on the map to pin your starting location.
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="commuterMode">Commuter Mode & Respiration Rate</label>
+              <select id="commuterMode" class="form-input">
+                <option value="pedestrian" selected>🚶 Pedestrian / Jogger (28 L/min - High Intake)</option>
+                <option value="cyclist">🚴 Cyclist / Micro-mobility (45 L/min - Peak Intake)</option>
+                <option value="vehicle">🚗 Closed Car / EV (12 L/min - Cabin Filtered)</option>
+              </select>
+            </div>
+
+            <button id="btnComputeRoutes" class="btn-primary">
+              <span>Compute Clean Route</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
             </button>
           </div>
-          <p class="panel-desc">Compare the fastest high-exposure artery vs. health-optimized green corridor.</p>
-          
-          <!-- Dropdown Inputs (Hidden when Click-to-Route is Active) -->
-          <div id="dropdownRoutingControls">
-            <div class="form-group">
-              <label for="originSelect">Origin Node</label>
-              <select id="originSelect" class="form-input">
-                <option value="bhopal_station">Bhopal Railway Station</option>
-                <option value="mp_nagar">MP Nagar Zone-1</option>
-                <option value="new_market">New Market Commercial Hub</option>
-                <option value="arera_colony">Arera Colony E-8</option>
-              </select>
+
+          <!-- Module 2: Route Comparison & Inhalation Health Impact -->
+          <div class="panel-card results-card" id="routeAnalyticsPanel">
+            <div class="panel-header">
+              <span class="panel-icon">📊</span>
+              <h3>Exposure & Inhalation Impact</h3>
+            </div>
+            <div class="comparison-grid">
+              <div class="comparison-column standard">
+                <span class="col-tag">Fastest Artery</span>
+                <div class="col-metric" id="fastestTime">18 min</div>
+                <div class="col-sub">Mean AQI: <b id="fastestAqi">235</b></div>
+                <div class="col-sub danger-text" id="fastestDosage">Inhaled: 42.3 µg</div>
+                <div class="col-sub" id="fastestCigarettes" style="font-size: 0.7rem; opacity: 0.85;">≈ 1.9 cigarettes</div>
+              </div>
+              <div class="comparison-column green">
+                <span class="col-tag">AeroRoute Clean</span>
+                <div class="col-metric safe-text" id="greenTime">21 min</div>
+                <div class="col-sub">Mean AQI: <b id="greenAqi">112</b></div>
+                <div class="col-sub safe-badge" id="greenDosage">-38% Inhalation</div>
+                <div class="col-sub safe-text" id="greenCigarettes" style="font-size: 0.7rem; font-weight: 600;">≈ 1.1 cigarettes</div>
+              </div>
             </div>
 
-            <div class="form-group">
-              <label for="destSelect">Destination Node</label>
-              <select id="destSelect" class="form-input">
-                <option value="sirt_bhopal" selected>SIRT Campus, Ayodhya Bypass</option>
-                <option value="bhopal_aiims">AIIMS Bhopal</option>
-                <option value="van_vihar">Van Vihar Eco Buffer</option>
-                <option value="bhel_industrial">BHEL Industrial Zone</option>
-              </select>
+            <!-- Biological Health Impact Micro-Card -->
+            <div id="healthImpactCard" class="health-impact-card">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                <span style="font-size: 0.78rem; font-weight: 700; color: #f1f5f9; display: flex; align-items: center; gap: 6px;">
+                  🫁 Biological Dosage Summary
+                </span>
+                <span style="font-size: 0.62rem; background: rgba(16, 185, 129, 0.15); color: #34d399; padding: 2px 6px; border-radius: 4px; font-weight: 700;">
+                  VERIFIED METRIC
+                </span>
+              </div>
+
+              <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px;">
+                <div style="background: rgba(22, 31, 41, 0.7); padding: 6px 8px; border-radius: 6px;">
+                  <span style="display: block; font-size: 0.65rem; color: #94a3b8;">Ventilation Rate</span>
+                  <span id="ventilationRateVal" style="font-size: 0.85rem; font-weight: 700; color: #f8fafc; font-family: 'JetBrains Mono', monospace;">28 L/min</span>
+                </div>
+                <div style="background: rgba(22, 31, 41, 0.7); padding: 6px 8px; border-radius: 6px;">
+                  <span style="display: block; font-size: 0.65rem; color: #94a3b8;">PM2.5 Averted</span>
+                  <span id="pmAvertedVal" style="font-size: 0.85rem; font-weight: 700; color: #34d399; font-family: 'JetBrains Mono', monospace;">16.1 µg</span>
+                </div>
+              </div>
+
+              <div style="background: rgba(16, 185, 129, 0.08); border-left: 3px solid #10b981; padding: 7px 10px; border-radius: 4px;">
+                <p id="cigaretteEquivText" style="font-size: 0.72rem; color: #e2e8f0; line-height: 1.4; margin: 0;">
+                  Choosing <b>AeroRoute</b> prevents inhaling an estimated <b>16.1 µg of PM<sub>2.5</sub></b>, equivalent to smoking <b>0.8 fewer cigarettes</b>.
+                </p>
+              </div>
             </div>
           </div>
-
-          <!-- Feature 2: Click-to-Route Active Indicator Banner -->
-          <div id="clickRouteStatus" class="click-route-status" style="display: none; background: rgba(0, 242, 254, 0.08); border-left: 3px solid #00f2fe; padding: 10px; border-radius: 6px; margin-bottom: 12px;">
-            <div style="font-size: 0.75rem; font-weight: 700; color: #00f2fe; margin-bottom: 4px;" id="clickRouteStep">
-              Step 1: Click Origin on Map
-            </div>
-            <div style="font-size: 0.7rem; color: #94a3b8;" id="clickRouteCoords">
-              Click anywhere across Bhopal to pin your starting location.
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label for="commuterMode">Commuter Mode</label>
-            <select id="commuterMode" class="form-input">
-              <option value="pedestrian" selected>🚶 Pedestrian / Jogger (28 L/min - High Intake)</option>
-              <option value="cyclist">🚴 Cyclist / Micro-mobility (45 L/min - Peak Intake)</option>
-              <option value="vehicle">🚗 Closed Car / EV (12 L/min - Cabin Filtered)</option>
-            </select>
-          </div>
-
-          <button id="btnComputeRoutes" class="btn-primary">
-            <span>Compute Clean Route</span>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-          </button>
         </div>
 
-        <!-- Module 2: Route Comparison & Inhalation Health Impact -->
-        <div class="panel-card results-card" id="routeAnalyticsPanel">
-          <div class="panel-header">
-            <span class="panel-icon">📊</span>
-            <h3>Exposure Comparison</h3>
-          </div>
-          <div class="comparison-grid">
-            <div class="comparison-column standard">
-              <span class="col-tag">Fastest Route</span>
-              <div class="col-metric" id="fastestTime">18 min</div>
-              <div class="col-sub">Mean AQI: <b id="fastestAqi">235</b></div>
-              <div class="col-sub danger-text" id="fastestDosage">Inhaled: 42.3 µg</div>
-              <div class="col-sub" id="fastestCigarettes" style="font-size: 0.72rem; opacity: 0.85;">≈ 1.9 cigarettes</div>
-            </div>
-            <div class="comparison-column green">
-              <span class="col-tag">AeroRoute</span>
-              <div class="col-metric safe-text" id="greenTime">21 min</div>
-              <div class="col-sub">Mean AQI: <b id="greenAqi">112</b></div>
-              <div class="col-sub safe-badge" id="greenDosage">-38% Inhalation</div>
-              <div class="col-sub safe-text" id="greenCigarettes" style="font-size: 0.72rem; font-weight: 600;">≈ 1.1 cigarettes</div>
-            </div>
-          </div>
-
-          <!-- Feature 1: Respiration & Biological Health Impact Micro-Card -->
-          <div id="healthImpactCard" class="health-impact-card" style="margin-top: 14px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-              <span style="font-size: 0.8rem; font-weight: 700; color: #f1f5f9; display: flex; align-items: center; gap: 6px;">
-                🫁 Respiration Impact
-              </span>
-              <span style="font-size: 0.65rem; background: rgba(16, 185, 129, 0.15); color: #10b981; padding: 2px 6px; border-radius: 4px; font-weight: 700;">
-                BIOLOGICAL METRIC
-              </span>
-            </div>
-
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px;">
-              <div style="background: rgba(30, 41, 59, 0.5); padding: 6px 8px; border-radius: 6px;">
-                <span style="display: block; font-size: 0.68rem; color: #94a3b8;">Ventilation Rate</span>
-                <span id="ventilationRateVal" style="font-size: 0.88rem; font-weight: 700; color: #f8fafc; font-family: 'JetBrains Mono', monospace;">28 L/min</span>
+        <!-- TAB 2: INCIDENT BROADCASTING & URBAN ECO-BUFFER PLANNER -->
+        <div id="tab-planner" class="tab-pane">
+          <!-- Module 3: Crowdsourced Micro-Emission Incident & GeoJSON Spatial Store -->
+          <div class="panel-card">
+            <div class="panel-header" style="justify-content: space-between;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="panel-icon">🚨</span>
+                <h3>Report Hyperlocal Spike</h3>
               </div>
-              <div style="background: rgba(30, 41, 59, 0.5); padding: 6px 8px; border-radius: 6px;">
-                <span style="display: block; font-size: 0.68rem; color: #94a3b8;">PM2.5 Averted</span>
-                <span id="pmAvertedVal" style="font-size: 0.88rem; font-weight: 700; color: #10b981; font-family: 'JetBrains Mono', monospace;">16.1 µg</span>
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <button type="button" id="btnPickIncidentLocation" style="background: rgba(249, 115, 22, 0.14); border: 1px solid rgba(249, 115, 22, 0.4); color: #fb923c; padding: 3px 8px; border-radius: 6px; font-size: 0.68rem; cursor: pointer; font-weight: 700;">
+                  🎯 Pin on Map
+                </button>
+                <span id="geojsonStoreBadge" style="font-family: 'JetBrains Mono', monospace; font-size: 0.65rem; background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); padding: 2px 7px; border-radius: 4px; font-weight: 700;">
+                  0 GEOJSON
+                </span>
               </div>
             </div>
 
-            <div style="background: rgba(16, 185, 129, 0.08); border-left: 3px solid #10b981; padding: 8px 10px; border-radius: 4px;">
-              <p id="cigaretteEquivText" style="font-size: 0.74rem; color: #e2e8f0; line-height: 1.4; margin: 0;">
-                Choosing <b>AeroRoute</b> prevents inhaling an estimated <b>16.1 µg of PM<sub>2.5</sub></b>, equivalent to smoking <b>0.8 fewer cigarettes</b>.
+            <div id="incidentPinStatus" style="display: none; background: rgba(249, 115, 22, 0.1); border-left: 3px solid #f97316; padding: 8px 10px; border-radius: 5px; margin-bottom: 10px; font-size: 0.72rem; color: #fed7aa; line-height: 1.4;">
+              Click anywhere on the map to pin the exact incident location.
+            </div>
+
+            <div class="form-group">
+              <label for="incidentType">Spike Source (Color-Coded Broadcast Zone)</label>
+              <select id="incidentType" class="form-input">
+                <option value="Open Municipal Waste Burning">🟠 Open Municipal Waste Burning (Orange Zone)</option>
+                <option value="Uncovered Construction Dust Plume">🟡 Uncovered Construction Dust Plume (Amber Zone)</option>
+                <option value="Heavy Commercial Diesel Idling">🩷 Heavy Commercial Diesel Idling (Magenta Zone)</option>
+                <option value="Local Boiler / Furnace Smoke">🟣 Local Boiler / Furnace Smoke (Violet Zone)</option>
+              </select>
+            </div>
+            <button id="btnReportIncident" class="btn-secondary">
+              Broadcast Incident & Deploy Zone
+            </button>
+            <div style="display: flex; gap: 8px; margin-top: 8px;">
+              <button type="button" id="btnExportGeoJson" style="flex: 1; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); color: #34d399; padding: 7px 10px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; cursor: pointer;">
+                📥 Export GeoJSON
+              </button>
+              <button type="button" id="btnClearIncidents" style="background: rgba(244, 63, 94, 0.1); border: 1px solid rgba(244, 63, 94, 0.3); color: #fb7185; padding: 7px 10px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; cursor: pointer;" title="Clear stored incidents">
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <!-- Module 4: Municipal Green Buffer Corridor & Urban Planner Simulator -->
+          <div class="panel-card">
+            <div class="panel-header" style="justify-content: space-between;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="panel-icon">🌲</span>
+                <h3>Municipal Eco Buffers</h3>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="toggleGreenBuffers" checked>
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+            <p class="panel-desc">Visualizes municipal urban forestry zones and simulates new canopy buffer impact.</p>
+            <div class="eco-benefit-box">
+              <span class="eco-benefit-tag">VEGETATIVE DEPOSITION</span>
+              <p class="eco-benefit-text" id="ecoBufferSummaryText">
+                Eco buffers like <b>Van Vihar & Lake Fringe</b> naturally filter particulate matter, providing a <b>15–25% localized PM reduction</b>.
               </p>
             </div>
-          </div>
-        </div>
 
-        <!-- Module 3: Crowdsourced Micro-Emission Incident -->
-        <div class="panel-card">
-          <div class="panel-header">
-            <span class="panel-icon">🚨</span>
-            <h3>Report Hyperlocal Spike</h3>
-          </div>
-          <div class="form-group">
-            <label for="incidentType">Spike Source</label>
-            <select id="incidentType" class="form-input">
-              <option value="Open Municipal Waste Burning">Open Municipal Waste Burning</option>
-              <option value="Uncovered Construction Dust Plume">Uncovered Construction Dust Plume</option>
-              <option value="Heavy Commercial Diesel Idling">Heavy Commercial Diesel Idling</option>
-              <option value="Local Boiler / Furnace Smoke">Local Boiler / Furnace Smoke</option>
-            </select>
-          </div>
-          <button id="btnReportIncident" class="btn-secondary">
-            Broadcast Incident at Map Center
-          </button>
-        </div>
-
-        <!-- Feature 4: Municipal Green Buffer Corridor Layer -->
-        <div class="panel-card">
-          <div class="panel-header" style="justify-content: space-between;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <span class="panel-icon">🌲</span>
-              <h3>Municipal Eco Buffers</h3>
+            <div style="display: flex; gap: 8px; margin-top: 10px;">
+              <button type="button" id="btnSimulateEcoBuffer" style="flex: 1; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.4); color: #34d399; padding: 7px 10px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; cursor: pointer; transition: all 0.2s ease;">
+                🌱 Simulate New Eco-Buffer
+              </button>
+              <button type="button" id="btnResetSimulatedBuffers" style="display: none; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.3); color: #cbd5e1; padding: 7px 9px; border-radius: 6px; font-size: 0.72rem; font-weight: 600; cursor: pointer;">
+                Reset
+              </button>
             </div>
-            <label class="toggle-switch">
-              <input type="checkbox" id="toggleGreenBuffers" checked>
-              <span class="toggle-slider"></span>
-            </label>
+            <div id="ecoPlannerStatus" style="display: none; margin-top: 8px; background: rgba(16, 185, 129, 0.08); border-left: 3px solid #10b981; padding: 8px 10px; border-radius: 4px; font-size: 0.72rem; color: #d1fae5; line-height: 1.4;">
+              Click anywhere near a pollution hotspot on the map to deploy a proposed 1.2 km canopy buffer.
+            </div>
           </div>
-          <p class="panel-desc">Visualizes municipal urban forestry zones and high-canopy vegetative deposition belts.</p>
-          <div class="eco-benefit-box">
-            <span class="eco-benefit-tag">VEGETATIVE DEPOSITION</span>
-            <p class="eco-benefit-text">
-              Eco buffers like <b>Van Vihar & Lake Fringe</b> naturally filter particulate matter, providing a <b>15–25% localized PM reduction</b>.
-            </p>
-          </div>
-        </div>
-
-        <!-- Module 5: 3-Hour Predictive AQI Slider -->
-        <div class="panel-card">
-          <div class="panel-header">
-            <span class="panel-icon">⏳</span>
-            <h3>Predictive Dispersion (+3h)</h3>
-          </div>
-          <div class="slider-row">
-            <input type="range" id="timeForecastSlider" min="0" max="3" step="1" value="0" class="forecast-slider" />
-            <span id="forecastHourLabel" class="slider-val">Now (T+0)</span>
-          </div>
-          <p class="panel-hint">Simulates dispersion based on ambient wind speed & evening traffic density.</p>
         </div>
 
       </div>
 
       <footer class="sidebar-footer">
-        <span>AeroNova • Techfest IIT Bombay Zonals</span>
+        <span>Team AeroNova • Techfest IIT Bombay Finale</span>
       </footer>
     </aside>
 
@@ -240,7 +282,7 @@
     <main class="map-viewport">
       <div id="map"></div>
 
-      <!-- Feature 3: Floating Wind Vector Indicator HUD -->
+      <!-- Floating Wind Vector Indicator HUD (Top-Right) -->
       <div class="map-overlay wind-hud">
         <div class="wind-hud-content">
           <span class="wind-icon" id="windArrowIcon">↗</span>
@@ -253,7 +295,21 @@
         </div>
       </div>
 
-      <!-- Floating Map Overlays -->
+      <!-- Floating Predictive Plume Dispersion HUD (Bottom-Left on Map) -->
+      <div class="dispersion-hud">
+        <div class="dispersion-hud-header">
+          <span class="dispersion-hud-title">⏳ Plume Forecast (+3h)</span>
+          <span id="forecastHourLabel" class="slider-val">Now (T+0)</span>
+        </div>
+        <div class="slider-row" style="margin-top: 2px;">
+          <input type="range" id="timeForecastSlider" min="0" max="3" step="1" value="0" class="forecast-slider" />
+        </div>
+        <div class="dispersion-hud-sub">
+          Simulates downwind drift & evening traffic buildup.
+        </div>
+      </div>
+
+      <!-- Floating Map Overlays (Bottom-Right) -->
       <div class="map-overlay legend-card">
         <h4>Microclimate AQI Index</h4>
         <div class="legend-scale">
