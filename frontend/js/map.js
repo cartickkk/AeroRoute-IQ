@@ -2,30 +2,40 @@ let mapInstance = null;
 let hotspotLayerGroup = null;
 let fastestRouteLayer = null;
 let greenRouteLayer = null;
+let routeOriginMarker = null;
+let routeDestMarker = null;
 let incidentMarkerGroup = null;
 let greenBufferLayerGroup = null;
 let simulatedBufferLayerGroup = null;
 
-// Track active GeoJSON incidents in memory for dynamic route avoidance
-let activeIncidentFeatures = [];
+// Live GPS Turn-by-Turn Navigation State
+let liveNavMarker = null;
+let liveNavAccuracyCircle = null;
+let liveNavTrailLayer = null;
+let liveNavWatchId = null;
+let isNavigatingLive = false;
 
-// Incident Pinning State
+const NAV_MODE_EMOJIS = {
+  pedestrian: '🚶',
+  cyclist: '🚴',
+  motorbike: '🏍️',
+  vehicle: '🚗'
+};
+
+let activeIncidentFeatures = [];
 let incidentPinMode = false;
 let incidentTargetCoords = null;
 let incidentTargetMarker = null;
 
-// Urban Planner Simulated Eco-Buffers State
 let ecoPlannerMode = false;
 let simulatedEcoBuffers = [];
 
-// Click-to-Route State & Layers
 let clickRouteMode = false;
 let clickRouteStart = null;
 let clickRouteEnd = null;
 let clickMarkerA = null;
 let clickMarkerB = null;
 
-// Dynamic Surface Wind Vector State
 let WIND_VECTOR = {
   speedKmh: 14,
   fromDeg: 315,
@@ -46,6 +56,19 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
+function isPointInPolygon(lat, lng, polygonCoords) {
+  if (!Array.isArray(polygonCoords) || polygonCoords.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = polygonCoords.length - 1; i < polygonCoords.length; j = i++) {
+    const xi = polygonCoords[i][0], yi = polygonCoords[i][1];
+    const xj = polygonCoords[j][0], yj = polygonCoords[j][1];
+    const intersect = ((yi > lng) !== (yj > lng)) &&
+      (lat < ((xj - xi) * (lng - yi)) / ((yj - yi) || 1e-9) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
 function updateWindVector(windObj, forecastHour = 0) {
   if (windObj) {
     WIND_VECTOR = { ...WIND_VECTOR, ...windObj };
@@ -60,7 +83,7 @@ function updateWindVector(windObj, forecastHour = 0) {
     arrowEl.style.transform = `rotate(${cssRotation}deg)`;
   }
   if (speedEl) {
-    speedEl.innerText = `${WIND_VECTOR.speedKmh + (forecastHour * 3)} km/h`;
+    speedEl.innerText = `${WIND_VECTOR.speedKmh} km/h`;
   }
   if (dirEl) {
     dirEl.innerText = WIND_VECTOR.label;
@@ -84,36 +107,256 @@ function getAqiTheme(aqi) {
 }
 
 function initMap() {
+  const center = window.CONFIG?.DEFAULT_CENTER || [23.2465, 77.4185];
+  const zoom = window.CONFIG?.DEFAULT_ZOOM || 13;
+
   mapInstance = L.map('map', {
     zoomControl: false
-  }).setView(CONFIG.DEFAULT_CENTER, CONFIG.DEFAULT_ZOOM);
+  }).setView(center, zoom);
 
   L.control.zoom({ position: 'topright' }).addTo(mapInstance);
 
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 18,
-    attribution: '© OpenStreetMap contributors | AeroRoute IQ'
-  }).addTo(mapInstance);
+  const primaryBase = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap contributors | AeroRoute IQ'
+  });
+
+  let fallbackActivated = false;
+  primaryBase.on('tileerror', () => {
+    if (fallbackActivated) return;
+    fallbackActivated = true;
+    L.tileLayer(
+      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+      {
+        maxNativeZoom: 18,
+        maxZoom: 19,
+        attribution: 'Tiles &copy; Esri | AeroRoute IQ'
+      }
+    ).addTo(mapInstance);
+  });
+
+  primaryBase.addTo(mapInstance);
 
   hotspotLayerGroup = L.layerGroup().addTo(mapInstance);
   incidentMarkerGroup = L.layerGroup().addTo(mapInstance);
   greenBufferLayerGroup = L.layerGroup().addTo(mapInstance);
   simulatedBufferLayerGroup = L.layerGroup().addTo(mapInstance);
 
-  renderHotspots(CONFIG.INITIAL_HOTSPOTS, 0);
+  setTimeout(() => mapInstance.invalidateSize(true), 120);
+  setTimeout(() => mapInstance.invalidateSize(true), 500);
+  window.addEventListener('resize', () => mapInstance.invalidateSize(true));
+  mapInstance.on('moveend zoomend', () => mapInstance.invalidateSize(false));
+
+  if (window.CONFIG?.INITIAL_HOTSPOTS) {
+    renderHotspots(window.CONFIG.INITIAL_HOTSPOTS, 0);
+  }
   renderGreenBuffers(true);
   enableMapClickListener();
 }
 
+function stopLiveNavigation() {
+  isNavigatingLive = false;
+  if (liveNavWatchId !== null && navigator.geolocation) {
+    navigator.geolocation.clearWatch(liveNavWatchId);
+    liveNavWatchId = null;
+  }
+  if (liveNavMarker && mapInstance && mapInstance.hasLayer(liveNavMarker)) {
+    mapInstance.removeLayer(liveNavMarker);
+  }
+  if (liveNavAccuracyCircle && mapInstance && mapInstance.hasLayer(liveNavAccuracyCircle)) {
+    mapInstance.removeLayer(liveNavAccuracyCircle);
+  }
+  if (liveNavTrailLayer && mapInstance && mapInstance.hasLayer(liveNavTrailLayer)) {
+    mapInstance.removeLayer(liveNavTrailLayer);
+  }
+  liveNavMarker = null;
+  liveNavAccuracyCircle = null;
+  liveNavTrailLayer = null;
+
+  const navHud = document.getElementById('liveNavHud');
+  if (navHud) navHud.style.display = 'none';
+
+  const startBtn = document.getElementById('btnStartNavigation');
+  if (startBtn) {
+    startBtn.innerHTML = '▶️ Start';
+    startBtn.style.background = 'linear-gradient(135deg, #0ea5e9, #0284c7)';
+  }
+}
+
+function _snapToNearestRouteSegment(lat, lng, path) {
+  if (!Array.isArray(path) || path.length === 0) return { point: [lat, lng], index: 0, distKm: 0 };
+  let bestIdx = 0;
+  let minD = Infinity;
+  for (let i = 0; i < path.length; i++) {
+    const d = haversineKm(lat, lng, path[i][0], path[i][1]);
+    if (d < minD) {
+      minD = d;
+      bestIdx = i;
+    }
+  }
+  const snapped = minD <= 0.12 ? path[bestIdx] : [lat, lng];
+  return { point: snapped, index: bestIdx, distKm: minD };
+}
+
+function startLiveNavigation(routeObj, modeKey = 'pedestrian', destLabel = 'Destination') {
+  if (!mapInstance || !routeObj || !Array.isArray(routeObj.path) || routeObj.path.length < 2) return;
+
+  stopLiveNavigation();
+  isNavigatingLive = true;
+
+  const emoji = NAV_MODE_EMOJIS[modeKey] || '🚶';
+  const speedKmh =
+    modeKey === 'motorbike' ? 31.0 :
+    modeKey === 'vehicle' ? 27.5 :
+    modeKey === 'cyclist' ? 15.8 : 6.2;
+
+  const routePath = routeObj.path;
+  const startCoord = routePath[0];
+  const destCoord = routePath[routePath.length - 1];
+  const totalDistKm = Number(routeObj.distanceKm || haversineKm(startCoord[0], startCoord[1], destCoord[0], destCoord[1]) || 1.0);
+  const totalDurationMin = Number(routeObj.durationMin || Math.max(3, Math.round((totalDistKm / speedKmh) * 60)));
+
+  const navHud = document.getElementById('liveNavHud');
+  const avatarEl = document.getElementById('navModeAvatar');
+  const instrEl = document.getElementById('navInstructionText');
+  const distEl = document.getElementById('navRemainingDist');
+  const minEl = document.getElementById('navRemainingMin');
+  const aqiEl = document.getElementById('navLiveStreetAqi');
+  const barEl = document.getElementById('navProgressBar');
+  const startBtn = document.getElementById('btnStartNavigation');
+
+  if (navHud) navHud.style.display = 'block';
+  if (avatarEl) avatarEl.textContent = emoji;
+  if (instrEl) instrEl.textContent = `Zooming to Start • Live GPS → ${destLabel}`;
+  if (distEl) distEl.textContent = `${totalDistKm.toFixed(1)} km`;
+  if (minEl) minEl.textContent = `${totalDurationMin} min`;
+  if (aqiEl) aqiEl.textContent = `AQI ${routeObj.meanAqi || 90}`;
+  if (barEl) barEl.style.width = '0%';
+  if (startBtn) {
+    startBtn.innerHTML = '⏹️ Stop';
+    startBtn.style.background = 'linear-gradient(135deg, #f43f5e, #e11d48)';
+  }
+
+  const navIcon = L.divIcon({
+    className: 'gmaps-live-nav-puck',
+    html: `
+      <div style="position:relative; width:46px; height:46px; display:flex; align-items:center; justify-content:center;">
+        <div style="position:absolute; inset:0; border-radius:50%; background:rgba(56, 189, 248, 0.30); border:2px solid #38bdf8; box-shadow:0 0 20px rgba(56, 189, 248, 0.9);"></div>
+        <div style="position:relative; width:32px; height:32px; border-radius:50%; background:#0f172a; border:2.5px solid #ffffff; display:flex; align-items:center; justify-content:center; font-size:17px; box-shadow:0 3px 10px rgba(0,0,0,0.65);">
+          ${emoji}
+        </div>
+      </div>
+    `,
+    iconSize: [46, 46],
+    iconAnchor: [23, 23]
+  });
+
+  liveNavMarker = L.marker(startCoord, {
+    icon: navIcon,
+    zIndexOffset: 2500
+  }).addTo(mapInstance);
+
+  liveNavAccuracyCircle = L.circle(startCoord, {
+    radius: 35,
+    color: '#38bdf8',
+    fillColor: '#38bdf8',
+    fillOpacity: 0.14,
+    weight: 1.5
+  }).addTo(mapInstance);
+
+  const traveledTrail = [startCoord];
+  liveNavTrailLayer = L.polyline(traveledTrail, {
+    color: '#38bdf8',
+    weight: 6,
+    opacity: 0.95
+  }).addTo(mapInstance);
+
+  mapInstance.invalidateSize(true);
+  mapInstance.flyTo(startCoord, 16, { duration: 0.85 });
+
+  if (!navigator.geolocation) {
+    if (instrEl) instrEl.textContent = 'GPS unavailable on this browser';
+    return;
+  }
+
+  liveNavWatchId = navigator.geolocation.watchPosition(
+    (pos) => {
+      if (!isNavigatingLive || !liveNavMarker) return;
+
+      const rawLat = pos.coords.latitude;
+      const rawLng = pos.coords.longitude;
+      const accuracyM = Math.min(120, Math.max(12, Math.round(pos.coords.accuracy || 25)));
+
+      const snap = _snapToNearestRouteSegment(rawLat, rawLng, routePath);
+      const activeCoord = snap.point;
+
+      liveNavMarker.setLatLng(activeCoord);
+      if (liveNavAccuracyCircle) {
+        liveNavAccuracyCircle.setLatLng([rawLat, rawLng]);
+        liveNavAccuracyCircle.setRadius(accuracyM);
+      }
+
+      const lastPt = traveledTrail[traveledTrail.length - 1];
+      if (!lastPt || haversineKm(lastPt[0], lastPt[1], activeCoord[0], activeCoord[1]) > 0.005) {
+        traveledTrail.push(activeCoord);
+        liveNavTrailLayer.setLatLngs(traveledTrail);
+      }
+
+      mapInstance.setView(activeCoord, Math.max(16, mapInstance.getZoom()), { animate: true });
+
+      const remDistKm = haversineKm(activeCoord[0], activeCoord[1], destCoord[0], destCoord[1]);
+      const remMin = remDistKm < 0.05 ? 0 : Math.max(1, Math.round((remDistKm / speedKmh) * 60));
+      const progressPct = Math.max(0, Math.min(100, Math.round((1 - remDistKm / Math.max(0.2, totalDistKm)) * 100)));
+      const liveLocalAqi = typeof computePathMeanAqi === 'function'
+        ? computePathMeanAqi([activeCoord, destCoord], true)
+        : (routeObj.meanAqi || 90);
+
+      if (distEl) distEl.textContent = `${remDistKm.toFixed(2)} km`;
+      if (minEl) minEl.textContent = `${remMin} min`;
+      if (aqiEl) aqiEl.textContent = `AQI ${liveLocalAqi}`;
+      if (barEl) barEl.style.width = `${progressPct}%`;
+
+      if (remDistKm <= 0.06) {
+        if (instrEl) instrEl.textContent = `🎉 Arrived at ${destLabel}!`;
+        if (barEl) barEl.style.width = '100%';
+      } else if (snap.distKm > 0.25) {
+        if (instrEl) instrEl.textContent = `Live GPS • ${Math.round(snap.distKm * 1000)}m from Clean Corridor`;
+      } else {
+        if (instrEl) instrEl.textContent = `Live GPS on Clean Corridor → ${destLabel}`;
+      }
+    },
+    (err) => {
+      console.warn('Live GPS watch notice:', err.message);
+      if (instrEl) {
+        instrEl.textContent = 'Waiting for GPS signal lock...';
+      }
+    },
+    {
+      enableHighAccuracy: true,
+      maximumAge: 1000,
+      timeout: 10000
+    }
+  );
+}
+
 function clearRouteLayers() {
+  stopLiveNavigation();
   if (fastestRouteLayer && mapInstance && mapInstance.hasLayer(fastestRouteLayer)) {
     mapInstance.removeLayer(fastestRouteLayer);
   }
   if (greenRouteLayer && mapInstance && mapInstance.hasLayer(greenRouteLayer)) {
     mapInstance.removeLayer(greenRouteLayer);
   }
+  if (routeOriginMarker && mapInstance && mapInstance.hasLayer(routeOriginMarker)) {
+    mapInstance.removeLayer(routeOriginMarker);
+  }
+  if (routeDestMarker && mapInstance && mapInstance.hasLayer(routeDestMarker)) {
+    mapInstance.removeLayer(routeDestMarker);
+  }
   fastestRouteLayer = null;
   greenRouteLayer = null;
+  routeOriginMarker = null;
+  routeDestMarker = null;
   resetClickPins();
 }
 
@@ -123,15 +366,20 @@ function switchMapCity(cityKey, forecastHour = 0) {
 
   clearRouteLayers();
   clearIncidentTargetPin();
-  mapInstance.flyTo(cityCfg.center, cityCfg.zoom, { duration: 1.1 });
+  mapInstance.invalidateSize(true);
+  mapInstance.setView(cityCfg.center, cityCfg.zoom, { animate: true });
 
-  renderHotspots(cityCfg.hotspots, forecastHour);
+  renderHotspots(window.CONFIG.INITIAL_HOTSPOTS || cityCfg.hotspots, forecastHour);
   const buffersVisible = document.getElementById('toggleGreenBuffers')?.checked ?? true;
   renderGreenBuffers(buffersVisible);
 }
 
 function getMitigatedHotspotAqi(spot, forecastHour = 0) {
-  let baseAqi = spot.aqi + (forecastHour * 14);
+  const hrIdx = Math.max(0, Math.min(3, forecastHour));
+  const baseAqi = Array.isArray(spot.forecastAqi) && typeof spot.forecastAqi[hrIdx] === 'number'
+    ? spot.forecastAqi[hrIdx]
+    : spot.aqi + (hrIdx * 12);
+
   let reductionRatio = 0;
 
   simulatedEcoBuffers.forEach(buf => {
@@ -142,8 +390,17 @@ function getMitigatedHotspotAqi(spot, forecastHour = 0) {
     }
   });
 
+  const buffersEnabled = document.getElementById('toggleGreenBuffers')?.checked ?? true;
+  if (buffersEnabled && Array.isArray(window.CONFIG?.GREEN_BUFFERS)) {
+    window.CONFIG.GREEN_BUFFERS.forEach(buf => {
+      if (isPointInPolygon(spot.coords[0], spot.coords[1], buf.coords)) {
+        reductionRatio += 0.16;
+      }
+    });
+  }
+
   reductionRatio = Math.min(0.45, reductionRatio);
-  const mitigatedAqi = Math.max(38, Math.round(baseAqi * (1 - reductionRatio)));
+  const mitigatedAqi = Math.max(32, Math.round(baseAqi * (1 - reductionRatio)));
   return {
     aqi: mitigatedAqi,
     reductionPct: Math.round(reductionRatio * 100)
@@ -171,7 +428,7 @@ function renderGreenBuffers(isVisible) {
         <strong style="color: #10b981;">🌲 ${buffer.name}</strong><br/>
         <span>Zone: <b>${buffer.type}</b></span><br/>
         <span>Deposition Impact: <b style="color:#34d399;">${buffer.pmDepositionBenefit} PM Exposure</b></span><br/>
-        <span style="font-size: 11px; color: #94a3b8;">High-density canopy bio-shield</span>
+        <span style="font-size: 11px; color: #94a3b8;">Active canopy bio-shield (dynamically lowers corridor AQI)</span>
       </div>
     `);
 
@@ -187,14 +444,15 @@ function renderHotspots(hotspots, forecastHour = 0) {
   const dLatDir = Math.cos(rad);
   const dLngDir = Math.sin(rad);
 
-  const speedScale = Math.max(0.6, WIND_VECTOR.speedKmh / 14);
-  const windDriftFactor = forecastHour * 0.0035 * speedScale;
+  const speedScale = Math.max(0.5, WIND_VECTOR.speedKmh / 14);
+  const windDriftFactor = forecastHour * 0.0036 * speedScale;
 
   hotspots.forEach(spot => {
     const mitigated = getMitigatedHotspotAqi(spot, forecastHour);
     const aqiScaled = mitigated.aqi;
     const theme = getAqiTheme(aqiScaled);
-    const baseRadius = spot.radius + (forecastHour * 160);
+    const dynamicScale = Math.max(0.85, Math.min(1.45, aqiScaled / Math.max(80, spot.aqi)));
+    const baseRadius = Math.round(spot.radius * dynamicScale + (forecastHour * 130));
 
     const shiftedCenter = [
       spot.coords[0] + dLatDir * windDriftFactor,
@@ -204,7 +462,7 @@ function renderHotspots(hotspots, forecastHour = 0) {
     const circle = L.circle(shiftedCenter, {
       color: theme.color,
       fillColor: theme.color,
-      fillOpacity: Math.max(0.18, 0.38 - (forecastHour * 0.05)),
+      fillOpacity: Math.max(0.18, 0.36 - (forecastHour * 0.04)),
       radius: baseRadius,
       weight: 2
     });
@@ -217,8 +475,8 @@ function renderHotspots(hotspots, forecastHour = 0) {
       <div style="font-family: inherit; font-size: 13px; line-height: 1.4;">
         <strong style="color: ${theme.color};">📍 ${spot.name}</strong><br/>
         <span>Category: <b>${theme.label}</b></span><br/>
-        <span>AQI (T+${forecastHour}h): <b>${aqiScaled}</b></span>${mitigationBadge}<br/>
-        <span>Wind Drift: <b>${WIND_VECTOR.speedKmh} km/h from ${WIND_VECTOR.label}</b></span>
+        <span>Live Forecast AQI (T+${forecastHour}h): <b>${aqiScaled}</b></span>${mitigationBadge}<br/>
+        <span>Wind Trajectory: <b>${WIND_VECTOR.speedKmh} km/h from ${WIND_VECTOR.label}</b></span>
       </div>
     `);
 
@@ -254,34 +512,123 @@ function renderHotspots(hotspots, forecastHour = 0) {
   });
 }
 
-function renderRoutes(fastest, green) {
+function renderRoutes(fastest, green, labels = {}) {
+  if (!mapInstance) return;
+
+  stopLiveNavigation();
+
   if (fastestRouteLayer && mapInstance.hasLayer(fastestRouteLayer)) {
     mapInstance.removeLayer(fastestRouteLayer);
   }
-  if (greenRouteLayer && mapInstance.hasLayer(greenRouteLayer)) {
+  if (greenRouteLayer && mapInstance && mapInstance.hasLayer(greenRouteLayer)) {
     mapInstance.removeLayer(greenRouteLayer);
   }
+  if (routeOriginMarker && mapInstance && mapInstance.hasLayer(routeOriginMarker)) {
+    mapInstance.removeLayer(routeOriginMarker);
+  }
+  if (routeDestMarker && mapInstance && mapInstance.hasLayer(routeDestMarker)) {
+    mapInstance.removeLayer(routeDestMarker);
+  }
+
+  greenRouteLayer = L.polyline(green.path, {
+    color: '#10b981',
+    weight: 6,
+    opacity: 0.84
+  }).addTo(mapInstance).bindPopup(`<b>AeroRoute Clean Corridor:</b> ${green.durationMin} min (${green.distanceKm || ''} km) | Mean AQI: ${green.meanAqi}`);
 
   fastestRouteLayer = L.polyline(fastest.path, {
     color: '#f43f5e',
     weight: 4,
-    opacity: 0.85,
-    dashArray: '6, 8'
-  }).addTo(mapInstance).bindPopup(`<b>Fastest Artery:</b> ${fastest.durationMin} min | AQI: ${fastest.meanAqi}`);
+    opacity: 0.98,
+    dashArray: '8, 8'
+  }).addTo(mapInstance).bindPopup(`<b>Fastest Road Artery:</b> ${fastest.durationMin} min (${fastest.distanceKm || ''} km) | Mean AQI: ${fastest.meanAqi}`);
 
-  greenRouteLayer = L.polyline(green.path, {
-    color: '#10b981',
-    weight: 5,
-    opacity: 0.95
-  }).addTo(mapInstance).bindPopup(`<b>AeroRoute Clean Corridor:</b> ${green.durationMin} min | AQI: ${green.meanAqi}`);
+  fastestRouteLayer.bringToFront();
 
-  const group = new L.featureGroup([fastestRouteLayer, greenRouteLayer]);
-  mapInstance.fitBounds(group.getBounds().pad(0.2));
+  const startCoord = fastest.path?.[0] || green.path?.[0];
+  const endCoord = fastest.path?.[fastest.path.length - 1] || green.path?.[green.path.length - 1];
+  const originTitle = labels.originLabel || 'Selected Origin';
+  const destTitle = labels.destLabel || 'Selected Destination';
+
+  if (startCoord) {
+    routeOriginMarker = L.marker(startCoord, {
+      icon: L.divIcon({
+        className: 'route-endpoint-origin',
+        html: `
+          <div style="position:relative; width:34px; height:34px; display:flex; align-items:center; justify-content:center;">
+            <div style="position:absolute; inset:0; border-radius:50%; background:rgba(16,185,129,0.28); border:1.5px solid #34d399;"></div>
+            <div style="position:relative; background:#10b981; color:#052e16; font-weight:800; border-radius:50%; width:22px; height:22px; display:flex; align-items:center; justify-content:center; border:2px solid #ffffff; box-shadow:0 0 10px rgba(16,185,129,0.9); font-size:11px;">A</div>
+          </div>
+        `,
+        iconSize: [34, 34],
+        iconAnchor: [17, 17]
+      })
+    })
+      .addTo(mapInstance)
+      .bindPopup(`<b>🟢 Origin (Start):</b> ${originTitle}<br/><span style="font-size:11px; color:#94a3b8;">[${startCoord[0].toFixed(4)}° N, ${startCoord[1].toFixed(4)}° E]</span>`);
+  }
+
+  if (endCoord) {
+    routeDestMarker = L.marker(endCoord, {
+      icon: L.divIcon({
+        className: 'route-endpoint-dest',
+        html: `
+          <div style="position:relative; width:34px; height:34px; display:flex; align-items:center; justify-content:center;">
+            <div style="position:absolute; inset:0; border-radius:50%; background:rgba(244,63,94,0.28); border:1.5px solid #fb7185;"></div>
+            <div style="position:relative; background:#f43f5e; color:#ffffff; font-weight:800; border-radius:50%; width:22px; height:22px; display:flex; align-items:center; justify-content:center; border:2px solid #ffffff; box-shadow:0 0 10px rgba(244,63,94,0.9); font-size:11px;">B</div>
+          </div>
+        `,
+        iconSize: [34, 34],
+        iconAnchor: [17, 17]
+      })
+    })
+      .addTo(mapInstance)
+      .bindPopup(`<b>🔴 Destination (End):</b> ${destTitle}<br/><span style="font-size:11px; color:#94a3b8;">[${endCoord[0].toFixed(4)}° N, ${endCoord[1].toFixed(4)}° E]</span>`);
+  }
+
+  const layers = [fastestRouteLayer, greenRouteLayer];
+  if (routeOriginMarker) layers.push(routeOriginMarker);
+  if (routeDestMarker) layers.push(routeDestMarker);
+
+  const group = new L.featureGroup(layers);
+  mapInstance.invalidateSize(true);
+  mapInstance.fitBounds(group.getBounds().pad(0.22), { maxZoom: 15 });
 }
 
-// ========================================================
-// INCIDENT PINNING & COLOR-CODED BROADCAST ZONES
-// ========================================================
+function updateBroadcastButtonState(isPinned, coords = null) {
+  const btnReport = document.getElementById('btnReportIncident');
+  const statusEl = document.getElementById('incidentPinStatus');
+
+  if (btnReport) {
+    if (isPinned && coords) {
+      btnReport.disabled = false;
+      btnReport.style.opacity = '1';
+      btnReport.style.cursor = 'pointer';
+      btnReport.textContent = '🚨 Broadcast Incident & Deploy Zone';
+    } else {
+      btnReport.disabled = true;
+      btnReport.style.opacity = '0.45';
+      btnReport.style.cursor = 'not-allowed';
+      btnReport.textContent = '🔒 Pin Location on Map to Enable Broadcast';
+    }
+  }
+
+  if (statusEl) {
+    if (isPinned && coords) {
+      statusEl.style.display = 'block';
+      statusEl.style.background = 'rgba(249, 115, 22, 0.12)';
+      statusEl.style.borderLeftColor = '#f97316';
+      statusEl.style.color = '#fed7aa';
+      statusEl.innerHTML = `📍 <b>Location Pinned:</b> [${coords.lat.toFixed(4)}° N, ${coords.lng.toFixed(4)}° E] — Broadcast unlocked.`;
+    } else if (!incidentPinMode) {
+      statusEl.style.display = 'block';
+      statusEl.style.background = 'rgba(148, 163, 184, 0.08)';
+      statusEl.style.borderLeftColor = '#64748b';
+      statusEl.style.color = '#cbd5e1';
+      statusEl.innerHTML = 'Step 1: Click <b>🎯 Pin on Map</b> above and select the exact incident spot to unlock Broadcast.';
+    }
+  }
+}
 
 function toggleIncidentPinMode(forceOff = false) {
   incidentPinMode = forceOff ? false : !incidentPinMode;
@@ -300,6 +647,9 @@ function toggleIncidentPinMode(forceOff = false) {
     }
     if (statusEl) {
       statusEl.style.display = 'block';
+      statusEl.style.background = 'rgba(249, 115, 22, 0.12)';
+      statusEl.style.borderLeftColor = '#f97316';
+      statusEl.style.color = '#fed7aa';
       statusEl.innerHTML = 'Click anywhere on the map to pin the exact incident location.';
     }
   } else {
@@ -308,9 +658,7 @@ function toggleIncidentPinMode(forceOff = false) {
       btn.style.color = '#fb923c';
       btn.textContent = '🎯 Pin on Map';
     }
-    if (statusEl && !incidentTargetCoords) {
-      statusEl.style.display = 'none';
-    }
+    updateBroadcastButtonState(Boolean(incidentTargetCoords), incidentTargetCoords);
   }
 }
 
@@ -335,26 +683,19 @@ function setIncidentTargetPin(lat, lng) {
     })
   })
     .addTo(mapInstance)
-    .bindPopup(`<b>Pinned Incident Location</b><br/>[${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E]<br/>Click <b>Broadcast Incident & Deploy Zone</b> to alert.`)
+    .bindPopup(`<b>Pinned Incident Location</b><br/>[${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E]<br/>Broadcast button is now unlocked.`)
     .openPopup();
 
   toggleIncidentPinMode(true);
+  updateBroadcastButtonState(true, incidentTargetCoords);
+}
 
-  const statusEl = document.getElementById('incidentPinStatus');
-  if (statusEl) {
-    statusEl.style.display = 'block';
-    statusEl.innerHTML = `📍 <b>Location Pinned:</b> [${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E] — ready to broadcast.`;
-  }
+function hasPinnedIncidentLocation() {
+  return Boolean(incidentTargetCoords);
 }
 
 function getTargetIncidentCoords() {
-  if (incidentTargetCoords) {
-    return incidentTargetCoords;
-  }
-  if (mapInstance && typeof mapInstance.getCenter === 'function') {
-    return mapInstance.getCenter();
-  }
-  return { lat: CONFIG.DEFAULT_CENTER[0], lng: CONFIG.DEFAULT_CENTER[1] };
+  return incidentTargetCoords;
 }
 
 function clearIncidentTargetPin() {
@@ -363,8 +704,7 @@ function clearIncidentTargetPin() {
     mapInstance.removeLayer(incidentTargetMarker);
   }
   incidentTargetMarker = null;
-  const statusEl = document.getElementById('incidentPinStatus');
-  if (statusEl) statusEl.style.display = 'none';
+  updateBroadcastButtonState(false, null);
 }
 
 function addIncidentGeoJsonFeature(feature, openPopup = false) {
@@ -442,10 +782,6 @@ function addIncidentMarker(latlng, typeLabel) {
   addIncidentGeoJsonFeature(feature, true);
 }
 
-// ========================================================
-// URBAN PLANNER SIMULATE NEW ECO-BUFFER TOOL
-// ========================================================
-
 function toggleEcoPlannerMode(forceOff = false) {
   ecoPlannerMode = forceOff ? false : !ecoPlannerMode;
 
@@ -514,7 +850,8 @@ function placeSimulatedEcoBuffer(lat, lng) {
   let totalDrop = 0;
 
   hotspots.forEach(spot => {
-    const before = spot.aqi + (currentHr * 14);
+    const hrIdx = Math.max(0, Math.min(3, currentHr));
+    const before = Array.isArray(spot.forecastAqi) ? spot.forecastAqi[hrIdx] : (spot.aqi + hrIdx * 12);
     const after = getMitigatedHotspotAqi(spot, currentHr).aqi;
     if (after < before) {
       impactedCount += 1;
@@ -535,6 +872,10 @@ function placeSimulatedEcoBuffer(lat, lng) {
         ? `✅ <b>${simulatedEcoBuffers.length} Proposed Buffer(s) Active:</b> Mitigated <b>${impactedCount} hotspot(s)</b>, cutting peak plume AQI by <b>-${totalDrop} pts</b> total.`
         : `✅ <b>${simulatedEcoBuffers.length} Proposed Buffer(s) Active:</b> Creating a clean microclimate corridor (place closer to a hotspot for direct plume interception).`;
   }
+
+  if (typeof recalculateCurrentRouteExposure === 'function') {
+    recalculateCurrentRouteExposure();
+  }
 }
 
 function resetSimulatedEcoBuffers() {
@@ -551,17 +892,17 @@ function resetSimulatedEcoBuffers() {
   if (window.CONFIG?.INITIAL_HOTSPOTS) {
     renderHotspots(window.CONFIG.INITIAL_HOTSPOTS, currentHr);
   }
-}
 
-// ========================================================
-// CLICK-TO-ROUTE & TRUE SPATIAL EXPOSURE PHYSICS
-// ========================================================
+  if (typeof recalculateCurrentRouteExposure === 'function') {
+    recalculateCurrentRouteExposure();
+  }
+}
 
 function toggleClickToRoute() {
   clickRouteMode = !clickRouteMode;
 
   const btn = document.getElementById('btnToggleClickRoute');
-  const dropdownArea = document.getElementById('dropdownRoutingControls');
+  const searchArea = document.getElementById('searchRoutingControls');
   const statusCard = document.getElementById('clickRouteStatus');
   const stepLabel = document.getElementById('clickRouteStep');
   const coordsLabel = document.getElementById('clickRouteCoords');
@@ -575,7 +916,7 @@ function toggleClickToRoute() {
       btn.style.color = '#090d11';
       btn.textContent = '❌ Cancel Click';
     }
-    if (dropdownArea) dropdownArea.style.display = 'none';
+    if (searchArea) searchArea.style.display = 'none';
     if (statusCard) statusCard.style.display = 'block';
     if (stepLabel) stepLabel.textContent = 'Step 1: Set Origin (Pin A)';
     if (coordsLabel) coordsLabel.textContent = 'Click anywhere on the map to set starting point.';
@@ -587,7 +928,7 @@ function toggleClickToRoute() {
       btn.style.color = '#34d399';
       btn.textContent = '📍 Click on Map';
     }
-    if (dropdownArea) dropdownArea.style.display = 'grid';
+    if (searchArea) searchArea.style.display = 'flex';
     if (statusCard) statusCard.style.display = 'none';
     resetClickPins();
   }
@@ -608,19 +949,16 @@ function enableMapClickListener() {
   mapInstance.on('click', (e) => {
     const { lat, lng } = e.latlng;
 
-    // Priority 1: Incident Location Pinning
     if (incidentPinMode) {
       setIncidentTargetPin(lat, lng);
       return;
     }
 
-    // Priority 2: Urban Planner Eco-Buffer Placement
     if (ecoPlannerMode) {
       placeSimulatedEcoBuffer(lat, lng);
       return;
     }
 
-    // Priority 3: Interactive Click-to-Route Pin Drop
     if (!clickRouteMode) return;
 
     const stepLabel = document.getElementById('clickRouteStep');
@@ -655,8 +993,8 @@ function enableMapClickListener() {
         })
       }).addTo(mapInstance).bindPopup('<b>Destination Pin B</b>').openPopup();
 
-      if (stepLabel) stepLabel.textContent = 'Route Calculated';
-      if (coordsLabel) coordsLabel.textContent = 'Corridors generated between Pin A and Pin B.';
+      if (stepLabel) stepLabel.textContent = 'Solving Clean Corridor...';
+      if (coordsLabel) coordsLabel.textContent = 'Computing cleanest OpenStreetMap road corridor...';
 
       computeDynamicClickRoutes(clickRouteStart, clickRouteEnd);
     }
@@ -664,31 +1002,40 @@ function enableMapClickListener() {
 }
 
 function computePathMeanAqi(pathCoords, isCleanCorridor = false) {
+  if (!Array.isArray(pathCoords) || pathCoords.length === 0) return isCleanCorridor ? 95 : 185;
+
   const hotspots = window.CONFIG?.INITIAL_HOTSPOTS || [];
+  const greenBuffers = window.CONFIG?.GREEN_BUFFERS || [];
+  const buffersEnabled = document.getElementById('toggleGreenBuffers')?.checked ?? true;
   const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
 
+  const rad = (WIND_VECTOR.directionDeg * Math.PI) / 180;
+  const dLatDir = Math.cos(rad);
+  const dLngDir = Math.sin(rad);
+  const speedScale = Math.max(0.5, WIND_VECTOR.speedKmh / 14);
+  const windDriftFactor = currentHr * 0.0036 * speedScale;
+
+  const stride = Math.max(1, Math.floor(pathCoords.length / 18));
   const samples = [];
-  for (let i = 0; i < pathCoords.length - 1; i++) {
-    const [lat1, lng1] = pathCoords[i];
-    const [lat2, lng2] = pathCoords[i + 1];
-    for (let step = 0; step <= 2; step++) {
-      const t = step / 3;
-      samples.push([lat1 + (lat2 - lat1) * t, lng1 + (lng2 - lng1) * t]);
-    }
+  for (let i = 0; i < pathCoords.length; i += stride) {
+    samples.push(pathCoords[i]);
   }
   samples.push(pathCoords[pathCoords.length - 1]);
 
   let totalAqi = 0;
   samples.forEach(([sLat, sLng]) => {
-    let pointAqi = isCleanCorridor ? 92 : 148;
+    let pointAqi = isCleanCorridor ? 82 : 124;
 
     hotspots.forEach(spot => {
-      const distKm = haversineKm(sLat, sLng, spot.coords[0], spot.coords[1]);
-      const radiusKm = (spot.radius || 1000) / 1000;
-      if (distKm < radiusKm * 2.2) {
+      const shiftedLat = spot.coords[0] + dLatDir * windDriftFactor;
+      const shiftedLng = spot.coords[1] + dLngDir * windDriftFactor;
+      const distKm = haversineKm(sLat, sLng, shiftedLat, shiftedLng);
+      const radiusKm = ((spot.radius || 1000) + currentHr * 130) / 1000;
+
+      if (distKm < radiusKm * 1.8) {
         const effectiveSpotAqi = getMitigatedHotspotAqi(spot, currentHr).aqi;
-        const influence = Math.max(0, 1 - distKm / (radiusKm * 2.2));
-        pointAqi += (effectiveSpotAqi - 90) * influence * 0.65;
+        const influence = Math.max(0, 1 - distKm / (radiusKm * 1.8));
+        pointAqi += (effectiveSpotAqi - 80) * influence * 0.85;
       }
     });
 
@@ -700,99 +1047,51 @@ function computePathMeanAqi(pathCoords, isCleanCorridor = false) {
       }
     });
 
+    if (buffersEnabled) {
+      greenBuffers.forEach(buf => {
+        if (isPointInPolygon(sLat, sLng, buf.coords)) {
+          pointAqi *= 0.72;
+        }
+      });
+    }
+
     simulatedEcoBuffers.forEach(buf => {
       const distKm = haversineKm(sLat, sLng, buf.coords[0], buf.coords[1]);
       if (distKm <= 1.4) {
-        pointAqi *= 0.82;
+        pointAqi *= 0.72;
       }
     });
 
     totalAqi += pointAqi;
   });
 
-  return Math.max(42, Math.min(340, Math.round(totalAqi / samples.length)));
+  return Math.max(38, Math.min(350, Math.round(totalAqi / samples.length)));
 }
 
-function computeDynamicClickRoutes(start, end) {
-  const midLat = (start[0] + end[0]) / 2;
-  const midLng = (start[1] + end[1]) / 2;
-  const directPath = [start, [midLat, midLng], end];
-
-  const hazardPoints = [
-    ...(window.CONFIG?.INITIAL_HOTSPOTS || []).filter(h => h.aqi > 120).map(h => ({ coords: h.coords, aqi: h.aqi })),
-    ...activeIncidentFeatures.map(f => ({
-      coords: [f.geometry.coordinates[1], f.geometry.coordinates[0]],
-      aqi: 260
-    }))
-  ];
-
-  let nearestHotspot = null;
-  let minDist = Infinity;
-
-  hazardPoints.forEach(spot => {
-    const dist = haversineKm(midLat, midLng, spot.coords[0], spot.coords[1]);
-    if (dist < minDist) {
-      minDist = dist;
-      nearestHotspot = spot;
-    }
-  });
-
-  let offsetLat = -0.015;
-  let offsetLng = -0.016;
-
-  if (nearestHotspot) {
-    const pushLat = midLat - nearestHotspot.coords[0];
-    const pushLng = midLng - nearestHotspot.coords[1];
-    const norm = Math.sqrt(pushLat * pushLat + pushLng * pushLng) || 1;
-    offsetLat = (pushLat / norm) * 0.020;
-    offsetLng = (pushLng / norm) * 0.020;
-  }
-
-  const greenWaypoint1 = [
-    start[0] + (midLat - start[0]) * 0.6 + offsetLat,
-    start[1] + (midLng - start[1]) * 0.6 + offsetLng
-  ];
-  const greenWaypoint2 = [
-    midLat + (end[0] - midLat) * 0.4 + offsetLat,
-    midLng + (end[1] - midLng) * 0.4 + offsetLng
-  ];
-  const cleanPath = [start, greenWaypoint1, greenWaypoint2, end];
-
-  const distKm = Math.max(1.2, Math.round(haversineKm(start[0], start[1], end[0], end[1]) * 10) / 10);
+async function computeDynamicClickRoutes(start, end) {
   const mode = document.getElementById('commuterMode')?.value || 'pedestrian';
+  const stepLabel = document.getElementById('clickRouteStep');
+  const coordsLabel = document.getElementById('clickRouteCoords');
 
-  const minPerKm = mode === 'vehicle' ? 2.1 : mode === 'cyclist' ? 3.8 : 9.5;
+  if (typeof API !== 'undefined' && API.buildDynamicCorridorsFromCoords) {
+    const result = await API.buildDynamicCorridorsFromCoords(start, end, mode);
+    renderRoutes(result.fastest, result.green, {
+      originLabel: 'Pinned Origin (A)',
+      destLabel: 'Pinned Destination (B)'
+    });
 
-  const fastestMeanAqi = computePathMeanAqi(directPath, false);
-  const greenMeanAqi = Math.min(fastestMeanAqi - 28, computePathMeanAqi(cleanPath, true));
+    if (typeof updateHealthImpactCard === 'function') {
+      updateHealthImpactCard(result.fastest, result.green, mode);
+    }
 
-  const fastest = {
-    path: directPath,
-    durationMin: Math.max(4, Math.round(distKm * minPerKm)),
-    meanAqi: fastestMeanAqi,
-    distanceKm: distKm
-  };
+    const startNavBtn = document.getElementById('btnStartNavigation');
+    if (startNavBtn && result?.green) {
+      startNavBtn.style.display = 'inline-flex';
+    }
 
-  const green = {
-    path: cleanPath,
-    durationMin: Math.max(5, Math.round(distKm * 1.16 * minPerKm)),
-    meanAqi: Math.max(42, greenMeanAqi),
-    distanceKm: Math.round(distKm * 1.16 * 10) / 10
-  };
-
-  renderRoutes(fastest, green);
-
-  if (typeof updateHealthImpactCard === 'function') {
-    updateHealthImpactCard(fastest, green, mode);
+    if (stepLabel) stepLabel.textContent = 'Clean Corridor Solved';
+    if (coordsLabel) {
+      coordsLabel.textContent = `Fastest: ${result.fastest.distanceKm} km | Clean: ${result.green.distanceKm} km.`;
+    }
   }
-
-  const fastestTimeEl = document.getElementById('fastestTime');
-  const fastestAqiEl = document.getElementById('fastestAqi');
-  const greenTimeEl = document.getElementById('greenTime');
-  const greenAqiEl = document.getElementById('greenAqi');
-
-  if (fastestTimeEl) fastestTimeEl.innerText = `${fastest.durationMin} min`;
-  if (fastestAqiEl) fastestAqiEl.innerText = fastest.meanAqi;
-  if (greenTimeEl) greenTimeEl.innerText = `${green.durationMin} min`;
-  if (greenAqiEl) greenAqiEl.innerText = green.meanAqi;
 }

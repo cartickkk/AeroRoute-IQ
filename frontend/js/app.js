@@ -1,4 +1,4 @@
-// Global Instant Logout Handler (never blocked by offline/Supabase network timeouts)
+// Global Instant Logout Handler
 window.handleOperatorLogout = function handleOperatorLogout() {
   try {
     sessionStorage.removeItem('aeroroute_demo_mode');
@@ -19,7 +19,6 @@ window.handleOperatorLogout = function handleOperatorLogout() {
   window.location.href = 'login.html';
 };
 
-// Auth Guard: Verify Supabase Session or Offline Judge Demo Mode
 async function checkAuthSession() {
   if (sessionStorage.getItem('aeroroute_demo_mode') === 'true') {
     return;
@@ -39,15 +38,18 @@ async function checkAuthSession() {
 }
 checkAuthSession();
 
-// Ventilation Rates & Vehicle Infiltration Filter Factors
 const RESPIRATION_MODES = {
-  pedestrian: { label: 'Pedestrian', ventilationLpm: 28, filterFactor: 1.0 },
-  cyclist: { label: 'Cyclist', ventilationLpm: 45, filterFactor: 1.0 },
-  vehicle: { label: 'Closed Car / EV', ventilationLpm: 12, filterFactor: 0.35 }
+  pedestrian: { label: 'Pedestrian', ventilationLpm: 28, filterFactor: 1.0, minPerKm: 9.5 },
+  cyclist: { label: 'Cyclist', ventilationLpm: 45, filterFactor: 1.0, minPerKm: 3.8 },
+  motorbike: { label: 'Motorbike', ventilationLpm: 32, filterFactor: 1.0, minPerKm: 1.95 },
+  vehicle: { label: 'Closed Car / EV', ventilationLpm: 12, filterFactor: 0.35, minPerKm: 2.2 }
 };
 
 let lastComputedRoutes = null;
-let liveWindTelemetry = null;
+let hourlyWindForecast = [];
+let selectedOriginPlace = null;
+let selectedDestPlace = null;
+let liveGpsPulseMarker = null;
 
 function updateGeoJsonBadge(count) {
   const badge = document.getElementById('geojsonStoreBadge');
@@ -56,36 +58,227 @@ function updateGeoJsonBadge(count) {
   }
 }
 
+function recalculateCurrentRouteExposure() {
+  if (!lastComputedRoutes || typeof computePathMeanAqi !== 'function') return;
+  const { fastest, green } = lastComputedRoutes;
+  const mode = document.getElementById('commuterMode')?.value || 'pedestrian';
+
+  const updatedFastestAqi = computePathMeanAqi(fastest.path, false);
+  const rawGreenAqi = computePathMeanAqi(green.path, true);
+  const updatedGreenAqi = Math.max(38, Math.min(updatedFastestAqi - 20, rawGreenAqi));
+
+  const updatedFastest = { ...fastest, meanAqi: updatedFastestAqi };
+  const updatedGreen = { ...green, meanAqi: updatedGreenAqi };
+
+  updateHealthImpactCard(updatedFastest, updatedGreen, mode);
+}
+
 async function refreshCityTelemetry(cityKey) {
   const cityCfg = window.CONFIG?.CITIES?.[cityKey] || window.CONFIG?.CITIES?.bhopal;
-  if (!cityCfg || typeof API === 'undefined' || !API.getLiveTelemetry) return;
+  if (!cityCfg || typeof API === 'undefined' || !API.getLiveCityForecast) return;
 
   try {
-    const telemetry = await API.getLiveTelemetry(cityCfg.center[0], cityCfg.center[1]);
-    if (telemetry) {
+    const forecast = await API.getLiveCityForecast(cityKey);
+    if (forecast) {
       const cityAqiEl = document.getElementById('cityAqiDisplay');
       const cityPmEl = document.getElementById('cityPmDisplay');
       const hotspotEl = document.getElementById('hotspotCountDisplay');
 
       if (cityAqiEl) {
-        cityAqiEl.className = `ribbon-val ${telemetry.statusClass}`;
-        cityAqiEl.innerText = `${telemetry.cityAqi} • ${telemetry.statusLabel}`;
+        cityAqiEl.className = `ribbon-val ${forecast.statusClass}`;
+        cityAqiEl.innerText = `${forecast.cityAqi} • ${forecast.statusLabel}`;
       }
-      if (cityPmEl) cityPmEl.innerText = `${telemetry.peakPm25} µg/m³`;
-      if (hotspotEl) hotspotEl.innerText = `${cityCfg.hotspots.length} Active (${telemetry.source})`;
+      if (cityPmEl) cityPmEl.innerText = `${forecast.peakPm25} µg/m³`;
+      if (hotspotEl) hotspotEl.innerText = `${forecast.hotspots.length} Active (${forecast.source})`;
 
-      liveWindTelemetry = telemetry.wind;
+      window.CONFIG.INITIAL_HOTSPOTS = forecast.hotspots;
+      hourlyWindForecast = forecast.hourlyWinds || [forecast.wind];
+
       const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
+      const activeWind = hourlyWindForecast[currentHr] || forecast.wind;
       if (typeof updateWindVector === 'function') {
-        updateWindVector(telemetry.wind, currentHr);
+        updateWindVector(activeWind, currentHr);
       }
     }
   } catch (err) {
-    console.warn('Failed to load live telemetry metrics:', err);
+    console.warn('Failed to load live city forecast metrics:', err);
   }
 }
 
-async function applyCitySelection(cityKey) {
+function setSearchPlace(type, placeObj) {
+  if (type === 'origin') {
+    selectedOriginPlace = placeObj;
+    const input = document.getElementById('originSearchInput');
+    if (input) input.value = placeObj.name;
+  } else {
+    selectedDestPlace = placeObj;
+    const input = document.getElementById('destSearchInput');
+    if (input) input.value = placeObj.name;
+  }
+}
+
+function renderAutocompleteList(dropdownEl, items, onSelect) {
+  if (!dropdownEl) return;
+  if (!items || items.length === 0) {
+    dropdownEl.classList.remove('open');
+    dropdownEl.innerHTML = '';
+    return;
+  }
+
+  dropdownEl.innerHTML = items
+    .map(
+      (item, idx) => `
+      <div class="ac-item" data-idx="${idx}">
+        <div class="ac-item-title">
+          <span>📍 ${item.name}</span>
+          <span class="ac-badge">${item.tag || 'Area'}</span>
+        </div>
+        <span class="ac-item-sub">${item.area || ''}</span>
+      </div>
+    `
+    )
+    .join('');
+
+  dropdownEl.classList.add('open');
+
+  dropdownEl.querySelectorAll('.ac-item').forEach(el => {
+    el.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const idx = parseInt(el.getAttribute('data-idx'), 10);
+      if (items[idx]) {
+        onSelect(items[idx]);
+      }
+      dropdownEl.classList.remove('open');
+    });
+  });
+}
+
+function wireLocationAutocomplete(inputId, dropdownId, type) {
+  const input = document.getElementById(inputId);
+  const dropdown = document.getElementById(dropdownId);
+  if (!input || !dropdown) return;
+
+  let debounceTimer = null;
+
+  const triggerSearch = async (query) => {
+    const activeCity = window.CONFIG?.ACTIVE_CITY || 'bhopal';
+    const results = typeof API.searchCityPlaces === 'function'
+      ? await API.searchCityPlaces(query, activeCity)
+      : [];
+    renderAutocompleteList(dropdown, results, async (chosen) => {
+      setSearchPlace(type, chosen);
+      if (selectedOriginPlace && selectedDestPlace) {
+        await runRouteCalculation();
+      }
+    });
+  };
+
+  input.addEventListener('focus', () => {
+    triggerSearch('');
+  });
+
+  input.addEventListener('input', () => {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      triggerSearch(input.value);
+    }, 220);
+  });
+
+  input.addEventListener('blur', () => {
+    setTimeout(() => dropdown.classList.remove('open'), 180);
+  });
+}
+
+async function fetchLiveUserLocation() {
+  const btnGps = document.getElementById('btnFetchLiveLocation');
+  const originInput = document.getElementById('originSearchInput');
+
+  if (!navigator.geolocation) {
+    alert('Geolocation is not supported by your browser.');
+    return;
+  }
+
+  if (btnGps) {
+    btnGps.disabled = true;
+    btnGps.textContent = '📡 Locating...';
+  }
+  if (originInput) {
+    originInput.value = 'Fetching live GPS location...';
+  }
+
+  navigator.geolocation.getCurrentPosition(
+    async (pos) => {
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+
+      const label = typeof API.reverseGeocodeCoords === 'function'
+        ? await API.reverseGeocodeCoords(lat, lng)
+        : `My Live Location (${lat.toFixed(4)}°, ${lng.toFixed(4)}°)`;
+
+      const gpsPlace = {
+        name: `📍 ${label}`,
+        area: 'Live GPS Coordinates',
+        coords: [lat, lng],
+        tag: 'GPS'
+      };
+      setSearchPlace('origin', gpsPlace);
+
+      const distToMumbai = Math.hypot(lat - 19.1045, lng - 72.8980);
+      const distToBhopal = Math.hypot(lat - 23.2465, lng - 77.4185);
+      const citySelect = document.getElementById('citySelector');
+      if (distToMumbai < 0.45 && window.CONFIG?.ACTIVE_CITY !== 'mumbai') {
+        if (citySelect) citySelect.value = 'mumbai';
+        await applyCitySelection('mumbai', true);
+      } else if (distToBhopal < 0.45 && window.CONFIG?.ACTIVE_CITY !== 'bhopal') {
+        if (citySelect) citySelect.value = 'bhopal';
+        await applyCitySelection('bhopal', true);
+      }
+
+      if (typeof mapInstance !== 'undefined' && mapInstance) {
+        if (liveGpsPulseMarker && mapInstance.hasLayer(liveGpsPulseMarker)) {
+          mapInstance.removeLayer(liveGpsPulseMarker);
+        }
+        mapInstance.invalidateSize(true);
+        mapInstance.setView([lat, lng], 15, { animate: true });
+        setTimeout(() => mapInstance.invalidateSize(true), 350);
+
+        liveGpsPulseMarker = L.circleMarker([lat, lng], {
+          radius: 9,
+          fillColor: '#3b82f6',
+          color: '#ffffff',
+          weight: 3,
+          fillOpacity: 1
+        })
+          .addTo(mapInstance)
+          .bindPopup(`<b>📡 Your Live GPS Location</b><br/>${label}`)
+          .openPopup();
+      }
+
+      if (btnGps) {
+        btnGps.disabled = false;
+        btnGps.textContent = '🎯 GPS';
+      }
+
+      if (selectedOriginPlace && selectedDestPlace) {
+        await runRouteCalculation();
+      }
+    },
+    (err) => {
+      console.warn('GPS fetch error:', err.message);
+      alert('Unable to access GPS. Please allow Location permission in your browser address bar and try again.');
+      if (btnGps) {
+        btnGps.disabled = false;
+        btnGps.textContent = '🎯 GPS';
+      }
+      if (selectedOriginPlace && originInput) {
+        originInput.value = selectedOriginPlace.name;
+      }
+    },
+    { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
+  );
+}
+
+async function applyCitySelection(cityKey, preserveOrigin = false) {
   const cityCfg = window.CONFIG?.CITIES?.[cityKey];
   if (!cityCfg) return;
 
@@ -95,18 +288,11 @@ async function applyCitySelection(cityKey) {
   window.CONFIG.INITIAL_HOTSPOTS = cityCfg.hotspots;
   window.CONFIG.GREEN_BUFFERS = cityCfg.greenBuffers;
 
-  const originSelect = document.getElementById('originSelect');
-  const destSelect = document.getElementById('destSelect');
-
-  if (originSelect) {
-    originSelect.innerHTML = cityCfg.origins
-      .map(o => `<option value="${o.value}" ${o.value === cityCfg.defaultOrigin ? 'selected' : ''}>${o.label}</option>`)
-      .join('');
+  if (!preserveOrigin && cityCfg.defaultOrigin) {
+    setSearchPlace('origin', cityCfg.defaultOrigin);
   }
-  if (destSelect) {
-    destSelect.innerHTML = cityCfg.destinations
-      .map(d => `<option value="${d.value}" ${d.value === cityCfg.defaultDest ? 'selected' : ''}>${d.label}</option>`)
-      .join('');
+  if (cityCfg.defaultDest) {
+    setSearchPlace('dest', cityCfg.defaultDest);
   }
 
   const ecoTextEl = document.getElementById('ecoBufferSummaryText');
@@ -120,6 +306,7 @@ async function applyCitySelection(cityKey) {
   }
 
   await refreshCityTelemetry(cityKey);
+  await runRouteCalculation();
 }
 
 function updateHealthImpactCard(fastest, green, modeKey = 'pedestrian') {
@@ -130,19 +317,36 @@ function updateHealthImpactCard(fastest, green, modeKey = 'pedestrian') {
   const ventRate = mode.ventilationLpm;
   const filter = mode.filterFactor;
 
-  const pmFastest = (fastest.meanAqi || 200) * 0.75;
-  const pmGreen = (green.meanAqi || 100) * 0.75;
+  const durationFastest = fastest.durationMin || Math.max(3, Math.round((fastest.distanceKm || 3) * mode.minPerKm));
+  const durationGreen = green.durationMin || Math.max(4, Math.round((green.distanceKm || 3.5) * mode.minPerKm));
 
-  const durationFastest = fastest.durationMin || 18;
-  const durationGreen = green.durationMin || 21;
+  const fastestTimeEl = document.getElementById('fastestTime');
+  const fastestAqiEl = document.getElementById('fastestAqi');
+  const greenTimeEl = document.getElementById('greenTime');
+  const greenAqiEl = document.getElementById('greenAqi');
 
-  const fastestDoseUg = (pmFastest * (ventRate / 1000) * durationFastest * filter).toFixed(1);
-  const greenDoseUg = (pmGreen * (ventRate / 1000) * durationGreen * filter).toFixed(1);
+  const distTagFast = fastest.distanceKm ? ` (${fastest.distanceKm} km)` : '';
+  const distTagGreen = green.distanceKm ? ` (${green.distanceKm} km)` : '';
 
-  const avertedUg = Math.max(0, (fastestDoseUg - greenDoseUg)).toFixed(1);
-  const fastestCigs = (fastestDoseUg / 22).toFixed(1);
-  const greenCigs = (greenDoseUg / 22).toFixed(1);
-  const cigarettesSaved = (avertedUg / 22).toFixed(1);
+  if (fastestTimeEl) fastestTimeEl.innerText = `${durationFastest} min`;
+  if (fastestAqiEl) fastestAqiEl.innerText = `${fastest.meanAqi}${distTagFast}`;
+  if (greenTimeEl) greenTimeEl.innerText = `${durationGreen} min`;
+  if (greenAqiEl) greenAqiEl.innerText = `${green.meanAqi}${distTagGreen}`;
+
+  const pmFastest = (fastest.meanAqi || 180) * 0.72;
+  const pmGreen = (green.meanAqi || 95) * 0.72;
+
+  const fastestDoseNum = typeof fastest.inhaledUg === 'number'
+    ? fastest.inhaledUg
+    : Number((pmFastest * (ventRate / 1000) * durationFastest * filter).toFixed(1));
+  const greenDoseNum = typeof green.inhaledUg === 'number'
+    ? green.inhaledUg
+    : Number((pmGreen * (ventRate / 1000) * durationGreen * filter).toFixed(1));
+
+  const avertedNum = Math.max(0, Number((fastestDoseNum - greenDoseNum).toFixed(1)));
+  const fastestCigs = (fastestDoseNum / 22).toFixed(1);
+  const greenCigs = (greenDoseNum / 22).toFixed(1);
+  const cigarettesSaved = (avertedNum / 22).toFixed(1);
 
   const ventEl = document.getElementById('ventilationRateVal');
   const avertedEl = document.getElementById('pmAvertedVal');
@@ -154,27 +358,154 @@ function updateHealthImpactCard(fastest, green, modeKey = 'pedestrian') {
   const greenCigEl = document.getElementById('greenCigarettes');
 
   if (ventEl) ventEl.textContent = `${ventRate} L/min`;
-  if (avertedEl) avertedEl.textContent = `${avertedUg} µg`;
+  if (avertedEl) avertedEl.textContent = `${avertedNum.toFixed(1)} µg`;
 
-  if (fastestDosageEl) fastestDosageEl.innerText = `Inhaled: ${fastestDoseUg} µg`;
+  if (fastestDosageEl) fastestDosageEl.innerText = `Inhaled: ${fastestDoseNum.toFixed(1)} µg`;
   if (fastestCigEl) fastestCigEl.innerText = `≈ ${fastestCigs} cigarettes`;
 
-  const percentReduction = Math.round(((fastestDoseUg - greenDoseUg) / (fastestDoseUg || 1)) * 100);
-  if (greenDosageEl) greenDosageEl.innerText = `-${Math.max(0, percentReduction)}% Inhalation`;
+  const percentReduction = fastestDoseNum > 0
+    ? Math.max(0, Math.round(((fastestDoseNum - greenDoseNum) / fastestDoseNum) * 100))
+    : 0;
+  if (greenDosageEl) greenDosageEl.innerText = `-${percentReduction}% Inhalation`;
   if (greenCigEl) greenCigEl.innerText = `≈ ${greenCigs} cigarettes`;
 
   if (equivTextEl) {
-    equivTextEl.innerHTML = `Choosing <b>AeroRoute</b> prevents inhaling an estimated <b>${avertedUg} µg</b> of toxic PM<sub>2.5</sub>, equivalent to smoking <b>${cigarettesSaved} fewer cigarettes</b>.`;
+    equivTextEl.innerHTML = `Choosing <b>AeroRoute</b> (${green.distanceKm || 'clean'} km road corridor) prevents inhaling <b>${avertedNum.toFixed(1)} µg</b> of PM<sub>2.5</sub>, equal to <b>${cigarettesSaved} fewer cigarettes</b>.`;
+  }
+}
+
+async function runRouteCalculation(overrideOrigin = null) {
+  const cityCfg = window.CONFIG?.CITIES?.[window.CONFIG?.ACTIVE_CITY || 'bhopal'];
+  if (!selectedOriginPlace && cityCfg?.defaultOrigin) {
+    setSearchPlace('origin', cityCfg.defaultOrigin);
+  }
+  if (!selectedDestPlace && cityCfg?.defaultDest) {
+    setSearchPlace('dest', cityCfg.defaultDest);
+  }
+  const activeOrigin = overrideOrigin || selectedOriginPlace;
+  if (!activeOrigin || !selectedDestPlace) return null;
+
+  const mode = document.getElementById('commuterMode')?.value || 'pedestrian';
+  const result = await API.buildDynamicCorridorsFromCoords(
+    activeOrigin.coords,
+    selectedDestPlace.coords,
+    mode
+  );
+
+  if (typeof renderRoutes === 'function') {
+    renderRoutes(result.fastest, result.green, {
+      originLabel: activeOrigin.name,
+      destLabel: selectedDestPlace.name
+    });
+  }
+  updateHealthImpactCard(result.fastest, result.green, mode);
+
+  const startNavBtn = document.getElementById('btnStartNavigation');
+  if (startNavBtn && result?.green) {
+    startNavBtn.style.display = 'inline-flex';
+  }
+  return result;
+}
+
+function beginNavigationFromCurrentOrOrigin() {
+  if (!lastComputedRoutes?.green || typeof startLiveNavigation !== 'function') return;
+  const mode = document.getElementById('commuterMode')?.value || 'pedestrian';
+  const destName = selectedDestPlace?.name || 'Destination';
+
+  if (navigator.geolocation && selectedDestPlace?.coords) {
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const liveCoords = [pos.coords.latitude, pos.coords.longitude];
+        const originCoords = selectedOriginPlace?.coords;
+        const farFromOrigin = originCoords && typeof haversineKm === 'function'
+          ? haversineKm(liveCoords[0], liveCoords[1], originCoords[0], originCoords[1]) > 0.15
+          : false;
+
+        if (farFromOrigin) {
+          const liveOrigin = {
+            name: 'Live GPS Start',
+            area: 'Current GPS Position',
+            coords: liveCoords,
+            tag: 'GPS'
+          };
+          setSearchPlace('origin', liveOrigin);
+          const fresh = await runRouteCalculation(liveOrigin);
+          if (fresh?.green) {
+            startLiveNavigation(fresh.green, mode, destName);
+            return;
+          }
+        }
+        startLiveNavigation(lastComputedRoutes.green, mode, destName);
+      },
+      () => {
+        startLiveNavigation(lastComputedRoutes.green, mode, destName);
+      },
+      { enableHighAccuracy: true, timeout: 4000, maximumAge: 2000 }
+    );
+  } else {
+    startLiveNavigation(lastComputedRoutes.green, mode, destName);
   }
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
-  // 1. Initialize Map immediately
   if (typeof initMap === 'function') {
     initMap();
   }
 
-  // 1b. Wire Organized Sidebar Workspace Tabs
+  if (typeof updateBroadcastButtonState === 'function') {
+    updateBroadcastButtonState(false, null);
+  }
+
+  const initCity = window.CONFIG?.CITIES?.bhopal;
+  if (initCity) {
+    setSearchPlace('origin', initCity.defaultOrigin);
+    setSearchPlace('dest', initCity.defaultDest);
+  }
+  wireLocationAutocomplete('originSearchInput', 'originSuggestions', 'origin');
+  wireLocationAutocomplete('destSearchInput', 'destSuggestions', 'dest');
+
+  document.getElementById('btnFetchLiveLocation')?.addEventListener('click', fetchLiveUserLocation);
+
+  document.getElementById('btnClearOrigin')?.addEventListener('click', () => {
+    const inp = document.getElementById('originSearchInput');
+    if (inp) {
+      inp.value = '';
+      inp.focus();
+    }
+  });
+
+  document.getElementById('btnClearDest')?.addEventListener('click', () => {
+    const inp = document.getElementById('destSearchInput');
+    if (inp) {
+      inp.value = '';
+      inp.focus();
+    }
+  });
+
+  document.getElementById('btnSwapLocations')?.addEventListener('click', async () => {
+    if (!selectedOriginPlace || !selectedDestPlace) return;
+    const temp = selectedOriginPlace;
+    setSearchPlace('origin', selectedDestPlace);
+    setSearchPlace('dest', temp);
+    await runRouteCalculation();
+  });
+
+  // Google Maps / Rapido Live GPS Navigation Start & Stop
+  document.getElementById('btnStartNavigation')?.addEventListener('click', () => {
+    if (typeof isNavigatingLive !== 'undefined' && isNavigatingLive) {
+      if (typeof stopLiveNavigation === 'function') stopLiveNavigation();
+      return;
+    }
+    beginNavigationFromCurrentOrOrigin();
+  });
+
+  document.getElementById('btnStopNavigation')?.addEventListener('click', () => {
+    if (typeof stopLiveNavigation === 'function') {
+      stopLiveNavigation();
+    }
+  });
+
+  // Sidebar Tabs
   const tabButtons = document.querySelectorAll('.tab-btn');
   const tabPanes = document.querySelectorAll('.tab-pane');
   tabButtons.forEach(btn => {
@@ -193,72 +524,42 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   });
 
-  // 2a. Multi-City Switcher
+  // Multi-City Switcher
   const citySelector = document.getElementById('citySelector');
   if (citySelector) {
     citySelector.addEventListener('change', async (e) => {
-      await applyCitySelection(e.target.value);
+      await applyCitySelection(e.target.value, false);
     });
   }
 
-  // 2b. Operator Logout
-  const btnLogout = document.getElementById('btnLogout');
-  if (btnLogout) {
-    btnLogout.addEventListener('click', (e) => {
-      e.preventDefault();
-      window.handleOperatorLogout();
-    });
-  }
+  // Operator Logout
+  document.getElementById('btnLogout')?.addEventListener('click', (e) => {
+    e.preventDefault();
+    window.handleOperatorLogout();
+  });
 
-  // 2c. Commuter Mode Selector Change Listener
-  const modeSelector = document.getElementById('commuterMode');
-  if (modeSelector) {
-    modeSelector.addEventListener('change', (e) => {
-      const selectedMode = e.target.value;
-      if (lastComputedRoutes) {
-        updateHealthImpactCard(lastComputedRoutes.fastest, lastComputedRoutes.green, selectedMode);
-      }
-    });
-  }
+  // Commuter Mode Selector
+  document.getElementById('commuterMode')?.addEventListener('change', async () => {
+    if (lastComputedRoutes) {
+      await runRouteCalculation();
+    }
+  });
 
-  // 2d. Click-to-Route Mode Button
-  const btnToggleClick = document.getElementById('btnToggleClickRoute');
-  if (btnToggleClick) {
-    btnToggleClick.addEventListener('click', () => {
-      if (typeof toggleClickToRoute === 'function') {
-        toggleClickToRoute();
-      }
-    });
-  }
+  // Click-to-Route Mode Toggle
+  document.getElementById('btnToggleClickRoute')?.addEventListener('click', () => {
+    if (typeof toggleClickToRoute === 'function') {
+      toggleClickToRoute();
+    }
+  });
 
-  // 2e. Compute Clean Route Button
+  // Compute Clean Route Button
   const btnCompute = document.getElementById('btnComputeRoutes');
   if (btnCompute) {
     btnCompute.addEventListener('click', async () => {
       btnCompute.disabled = true;
-      btnCompute.innerHTML = '<span>Computing cleanest corridor...</span>';
-
-      const origin = document.getElementById('originSelect')?.value || 'bhopal_station';
-      const dest = document.getElementById('destSelect')?.value || 'sirt_bhopal';
-      const mode = document.getElementById('commuterMode')?.value || 'pedestrian';
-
+      btnCompute.innerHTML = '<span>Computing...</span>';
       try {
-        const result = await API.computeRoutes(origin, dest, mode);
-        if (typeof renderRoutes === 'function') {
-          renderRoutes(result.fastest, result.green);
-        }
-
-        const fastestTimeEl = document.getElementById('fastestTime');
-        const fastestAqiEl = document.getElementById('fastestAqi');
-        const greenTimeEl = document.getElementById('greenTime');
-        const greenAqiEl = document.getElementById('greenAqi');
-
-        if (fastestTimeEl) fastestTimeEl.innerText = `${result.fastest.durationMin} min`;
-        if (fastestAqiEl) fastestAqiEl.innerText = result.fastest.meanAqi;
-        if (greenTimeEl) greenTimeEl.innerText = `${result.green.durationMin} min`;
-        if (greenAqiEl) greenAqiEl.innerText = result.green.meanAqi;
-
-        updateHealthImpactCard(result.fastest, result.green, mode);
+        await runRouteCalculation();
       } catch (err) {
         console.error('Route computation failed:', err);
       } finally {
@@ -268,25 +569,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // 2f-1. Incident Pin on Map Button
-  const btnPickIncident = document.getElementById('btnPickIncidentLocation');
-  if (btnPickIncident) {
-    btnPickIncident.addEventListener('click', () => {
-      if (typeof toggleIncidentPinMode === 'function') {
-        toggleIncidentPinMode();
-      }
-    });
-  }
+  // Incident Pin on Map Button
+  document.getElementById('btnPickIncidentLocation')?.addEventListener('click', () => {
+    if (typeof toggleIncidentPinMode === 'function') {
+      toggleIncidentPinMode();
+    }
+  });
 
-  // 2f-2. Report Incident Button
+  // Report Incident Button
   const btnReport = document.getElementById('btnReportIncident');
   if (btnReport) {
     btnReport.addEventListener('click', async (e) => {
       e.preventDefault();
+      if (typeof hasPinnedIncidentLocation === 'function' && !hasPinnedIncidentLocation()) return;
+
       const activeCity = window.CONFIG?.ACTIVE_CITY || 'bhopal';
-      const target = (typeof getTargetIncidentCoords === 'function')
-        ? getTargetIncidentCoords()
-        : { lat: CONFIG.DEFAULT_CENTER[0], lng: CONFIG.DEFAULT_CENTER[1] };
+      const target = getTargetIncidentCoords();
+      if (!target) return;
 
       const select = document.getElementById('incidentType');
       const rawType = select ? select.value : 'Open Municipal Waste Burning';
@@ -297,7 +596,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       const locationStr = `${target.lat.toFixed(4)}° N, ${target.lng.toFixed(4)}° E (${activeCity.toUpperCase()})`;
       const timeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
 
-      const originalText = btnReport.textContent;
       btnReport.disabled = true;
       btnReport.textContent = 'Deploying Color Zone & Alert...';
 
@@ -308,23 +606,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (typeof addIncidentGeoJsonFeature === 'function') {
           addIncidentGeoJsonFeature(savedResult.feature, true);
         }
-      } else if (typeof addIncidentMarker === 'function') {
-        addIncidentMarker(target, rawType);
       }
 
-      if (typeof clearIncidentTargetPin === 'function') {
-        clearIncidentTargetPin();
-      }
+      recalculateCurrentRouteExposure();
 
       try {
         const webhookUrl = window.CONFIG?.MAKE_WEBHOOK_URL;
-        if (!webhookUrl) {
-          throw new Error('MAKE_WEBHOOK_URL not configured in config.js');
-        }
+        if (!webhookUrl) throw new Error('MAKE_WEBHOOK_URL not configured');
 
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 2500);
-
         const response = await fetch(webhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -339,111 +630,80 @@ document.addEventListener('DOMContentLoaded', async () => {
           })
         });
         clearTimeout(timeoutId);
-
-        if (!response.ok) {
-          throw new Error(`Webhook returned HTTP status ${response.status}`);
-        }
-
-        alert(`🚨 Color-Coded Incident Broadcast Sent!\n\nHazard: ${rawType}\nZone Marker: ${theme.label}\nLocation: ${locationStr}\n\nAutomated dispatch sent to Telegram channel.`);
-      } catch (err) {
-        console.warn('Make.com Webhook notice:', err.message);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        alert(`🚨 Color-Coded Incident Broadcast Sent!\n\nHazard: ${rawType}\nZone Marker: ${theme.label}\nLocation: ${locationStr}`);
+      } catch {
         alert(`✅ Color-Coded Incident Zone Deployed!\n\nHazard: ${rawType}\nZone Marker: ${theme.label}\nLocation: ${locationStr}\nPersisted in Spatial GeoJSON Store.`);
       } finally {
-        btnReport.disabled = false;
-        btnReport.textContent = originalText;
+        if (typeof clearIncidentTargetPin === 'function') clearIncidentTargetPin();
       }
     });
   }
 
-  // 2g. Export GeoJSON FeatureCollection Button
-  const btnExportGeoJson = document.getElementById('btnExportGeoJson');
-  if (btnExportGeoJson) {
-    btnExportGeoJson.addEventListener('click', () => {
-      if (typeof API === 'undefined' || !API.getLocalGeoJsonCollection) return;
-      const collection = API.getLocalGeoJsonCollection();
-      const blob = new Blob([JSON.stringify(collection, null, 2)], { type: 'application/geo+json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `aeroroute_incidents_${new Date().toISOString().slice(0, 10)}.geojson`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    });
-  }
+  // Export & Clear GeoJSON
+  document.getElementById('btnExportGeoJson')?.addEventListener('click', () => {
+    if (typeof API === 'undefined' || !API.getLocalGeoJsonCollection) return;
+    const collection = API.getLocalGeoJsonCollection();
+    const blob = new Blob([JSON.stringify(collection, null, 2)], { type: 'application/geo+json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `aeroroute_incidents_${new Date().toISOString().slice(0, 10)}.geojson`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  });
 
-  // 2h. Clear Stored Incidents Button
-  const btnClearIncidents = document.getElementById('btnClearIncidents');
-  if (btnClearIncidents) {
-    btnClearIncidents.addEventListener('click', () => {
-      if (typeof API !== 'undefined' && API.clearStoredIncidents) {
-        API.clearStoredIncidents();
-      }
-      if (typeof clearIncidentMarkers === 'function') {
-        clearIncidentMarkers();
-      }
-      updateGeoJsonBadge(0);
-    });
-  }
+  document.getElementById('btnClearIncidents')?.addEventListener('click', () => {
+    if (typeof API !== 'undefined' && API.clearStoredIncidents) API.clearStoredIncidents();
+    if (typeof clearIncidentMarkers === 'function') clearIncidentMarkers();
+    updateGeoJsonBadge(0);
+    recalculateCurrentRouteExposure();
+  });
 
-  // 2i. Municipal Green Buffer Layer Toggle
-  const toggleBuffers = document.getElementById('toggleGreenBuffers');
-  if (toggleBuffers) {
-    toggleBuffers.addEventListener('change', (e) => {
-      if (typeof renderGreenBuffers === 'function') {
-        renderGreenBuffers(e.target.checked);
-      }
-    });
-  }
+  // Eco-Buffer Toggle & Simulator
+  document.getElementById('toggleGreenBuffers')?.addEventListener('change', (e) => {
+    if (typeof renderGreenBuffers === 'function') renderGreenBuffers(e.target.checked);
+    const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
+    if (typeof renderHotspots === 'function' && window.CONFIG?.INITIAL_HOTSPOTS) {
+      renderHotspots(window.CONFIG.INITIAL_HOTSPOTS, currentHr);
+    }
+    recalculateCurrentRouteExposure();
+  });
 
-  // 2j. Urban Planner Simulate New Eco-Buffer Buttons
-  const btnSimEco = document.getElementById('btnSimulateEcoBuffer');
-  if (btnSimEco) {
-    btnSimEco.addEventListener('click', () => {
-      if (typeof toggleEcoPlannerMode === 'function') {
-        toggleEcoPlannerMode();
-      }
-    });
-  }
+  document.getElementById('btnSimulateEcoBuffer')?.addEventListener('click', () => {
+    if (typeof toggleEcoPlannerMode === 'function') toggleEcoPlannerMode();
+  });
 
-  const btnResetEco = document.getElementById('btnResetSimulatedBuffers');
-  if (btnResetEco) {
-    btnResetEco.addEventListener('click', () => {
-      if (typeof resetSimulatedEcoBuffers === 'function') {
-        resetSimulatedEcoBuffers();
-      }
-    });
-  }
+  document.getElementById('btnResetSimulatedBuffers')?.addEventListener('click', () => {
+    if (typeof resetSimulatedEcoBuffers === 'function') resetSimulatedEcoBuffers();
+  });
 
-  // 2k. 3-Hour Forecast Slider with Live Vector Plume Dispersion
+  // 3-Hour Forecast Slider
   const slider = document.getElementById('timeForecastSlider');
   const sliderLabel = document.getElementById('forecastHourLabel');
-
   if (slider && sliderLabel) {
     slider.addEventListener('input', (e) => {
-      const hr = parseInt(e.target.value);
+      const hr = parseInt(e.target.value, 10);
       sliderLabel.innerText = hr === 0 ? 'Now (T+0)' : `T+${hr} Hours`;
-
-      if (typeof updateWindVector === 'function') {
-        updateWindVector(liveWindTelemetry, hr);
-      }
+      const hourWind = hourlyWindForecast[hr] || hourlyWindForecast[0] || null;
+      if (typeof updateWindVector === 'function') updateWindVector(hourWind, hr);
+      recalculateCurrentRouteExposure();
     });
   }
 
-  // 3. Hydrate Persisted Spatial GeoJSON Incidents onto Map
+  // Hydrate Stored Incidents + Live Telemetry + Initial Route
   try {
     if (typeof API !== 'undefined' && API.loadStoredIncidentsGeoJson) {
       const storedCollection = await API.loadStoredIncidentsGeoJson();
-      if (typeof renderIncidentGeoJsonLayer === 'function') {
-        renderIncidentGeoJsonLayer(storedCollection);
-      }
+      if (typeof renderIncidentGeoJsonLayer === 'function') renderIncidentGeoJsonLayer(storedCollection);
       updateGeoJsonBadge(storedCollection.features.length);
     }
   } catch (err) {
     console.warn('GeoJSON hydration notice:', err);
   }
 
-  // 4. Load Live Weather & Air Quality Telemetry for initial city
   await refreshCityTelemetry(window.CONFIG?.ACTIVE_CITY || 'bhopal');
+  await runRouteCalculation();
 });

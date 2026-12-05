@@ -11,11 +11,170 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
 
   <!-- Leaflet CSS -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 
-  <!-- App CSS (Absolute Paths for Vercel Compatibility) -->
+  <!-- App CSS -->
   <link rel="stylesheet" href="/css/style.css" />
   <link rel="stylesheet" href="/css/components.css" />
+
+  <style>
+    .search-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 10px;
+      position: relative;
+    }
+    .search-field-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .search-dot {
+      position: absolute;
+      left: 10px;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      pointer-events: none;
+      z-index: 2;
+    }
+    .search-dot.origin {
+      background: #10b981;
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.8);
+    }
+    .search-dot.dest {
+      background: #f43f5e;
+      box-shadow: 0 0 8px rgba(244, 63, 94, 0.8);
+    }
+    .location-search-input {
+      width: 100%;
+      padding: 9px 66px 9px 26px !important;
+      font-size: 0.78rem !important;
+      background: rgba(15, 23, 42, 0.88) !important;
+      border: 1px solid rgba(148, 163, 184, 0.25) !important;
+      border-radius: 8px !important;
+      color: #f8fafc !important;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    .location-search-input:focus {
+      outline: none;
+      border-color: #10b981 !important;
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.18);
+    }
+    .search-actions-inline {
+      position: absolute;
+      right: 6px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      z-index: 2;
+    }
+    .btn-gps-locate {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #34d399;
+      border-radius: 6px;
+      padding: 4px 7px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      transition: all 0.15s ease;
+    }
+    .btn-gps-locate:hover {
+      background: #10b981;
+      color: #052e16;
+    }
+    .btn-clear-input {
+      background: transparent;
+      border: none;
+      color: #64748b;
+      font-size: 0.8rem;
+      cursor: pointer;
+      padding: 2px 5px;
+      line-height: 1;
+    }
+    .btn-clear-input:hover {
+      color: #e2e8f0;
+    }
+    .btn-swap-locations {
+      position: absolute;
+      right: 34px;
+      top: 50%;
+      transform: translateY(-50%);
+      z-index: 4;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: #1e293b;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      color: #cbd5e1;
+      font-size: 0.72rem;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+    }
+    .btn-swap-locations:hover {
+      border-color: #10b981;
+      color: #34d399;
+    }
+    .autocomplete-dropdown {
+      position: absolute;
+      top: calc(100% + 4px);
+      left: 0;
+      right: 0;
+      background: #0f172a;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      border-radius: 8px;
+      max-height: 210px;
+      overflow-y: auto;
+      z-index: 9999;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+      display: none;
+    }
+    .autocomplete-dropdown.open {
+      display: block;
+    }
+    .ac-item {
+      padding: 8px 10px;
+      cursor: pointer;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ac-item:last-child {
+      border-bottom: none;
+    }
+    .ac-item:hover {
+      background: rgba(16, 185, 129, 0.14);
+    }
+    .ac-item-title {
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: #f1f5f9;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .ac-item-sub {
+      font-size: 0.66rem;
+      color: #94a3b8;
+    }
+    .ac-badge {
+      font-size: 0.58rem;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(16, 185, 129, 0.15);
+      color: #34d399;
+      font-weight: 700;
+    }
+  </style>
 </head>
 <body>
   <div class="app-layout">
@@ -53,15 +212,15 @@
       <section class="metric-ribbon">
         <div class="ribbon-item">
           <span class="ribbon-label">City Station AQI</span>
-          <span class="ribbon-val danger" id="cityAqiDisplay">218 • Poor</span>
+          <span class="ribbon-val danger" id="cityAqiDisplay">Loading...</span>
         </div>
         <div class="ribbon-item">
           <span class="ribbon-label">Peak PM2.5</span>
-          <span class="ribbon-val" id="cityPmDisplay">168 µg/m³</span>
+          <span class="ribbon-val" id="cityPmDisplay">-- µg/m³</span>
         </div>
         <div class="ribbon-item">
           <span class="ribbon-label">Hotspots</span>
-          <span class="ribbon-val warning" id="hotspotCountDisplay">8 Active</span>
+          <span class="ribbon-val warning" id="hotspotCountDisplay">Syncing...</span>
         </div>
       </section>
 
@@ -75,12 +234,11 @@
         </button>
       </nav>
 
-      <!-- Control Panels (Zero-Scroll Layout) -->
+      <!-- Control Panels -->
       <div class="sidebar-body">
         
         <!-- TAB 1: CLEAN CORRIDOR ROUTING & RESPIRATION EXPOSURE -->
         <div id="tab-routing" class="tab-pane active">
-          <!-- Module 1: Clean Corridor Routing & Click-to-Route -->
           <div class="panel-card">
             <div class="panel-header" style="justify-content: space-between;">
               <div style="display: flex; align-items: center; gap: 8px;">
@@ -92,25 +250,41 @@
               </button>
             </div>
             
-            <div id="dropdownRoutingControls" class="form-row-2col">
-              <div class="form-group">
-                <label for="originSelect">Origin Node</label>
-                <select id="originSelect" class="form-input">
-                  <option value="bhopal_station">Bhopal Railway Station</option>
-                  <option value="mp_nagar">MP Nagar Zone-1</option>
-                  <option value="new_market">New Market Commercial Hub</option>
-                  <option value="arera_colony">Arera Colony E-8</option>
-                </select>
+            <!-- Rapido/Ola-Style Autocomplete Search Bars + One-Click Live GPS Fetch -->
+            <div id="searchRoutingControls" class="search-stack">
+              <div class="search-field-wrap">
+                <span class="search-dot origin"></span>
+                <input
+                  type="text"
+                  id="originSearchInput"
+                  class="form-input location-search-input"
+                  placeholder="Search pickup or click GPS..."
+                  autocomplete="off"
+                />
+                <div class="search-actions-inline">
+                  <button type="button" id="btnClearOrigin" class="btn-clear-input" title="Clear pickup">✕</button>
+                  <button type="button" id="btnFetchLiveLocation" class="btn-gps-locate" title="Use my exact live GPS location">
+                    🎯 GPS
+                  </button>
+                </div>
+                <div id="originSuggestions" class="autocomplete-dropdown"></div>
               </div>
 
-              <div class="form-group">
-                <label for="destSelect">Destination Node</label>
-                <select id="destSelect" class="form-input">
-                  <option value="sirt_bhopal" selected>SIRT Campus, Ayodhya Bypass</option>
-                  <option value="bhopal_aiims">AIIMS Bhopal</option>
-                  <option value="van_vihar">Van Vihar Eco Buffer</option>
-                  <option value="bhel_industrial">BHEL Industrial Zone</option>
-                </select>
+              <button type="button" id="btnSwapLocations" class="btn-swap-locations" title="Swap pickup & drop">⇅</button>
+
+              <div class="search-field-wrap">
+                <span class="search-dot dest"></span>
+                <input
+                  type="text"
+                  id="destSearchInput"
+                  class="form-input location-search-input"
+                  placeholder="Where to? Search area, mall, campus..."
+                  autocomplete="off"
+                />
+                <div class="search-actions-inline">
+                  <button type="button" id="btnClearDest" class="btn-clear-input" title="Clear destination">✕</button>
+                </div>
+                <div id="destSuggestions" class="autocomplete-dropdown"></div>
               </div>
             </div>
 
@@ -128,14 +302,20 @@
               <select id="commuterMode" class="form-input">
                 <option value="pedestrian" selected>🚶 Pedestrian / Jogger (28 L/min - High Intake)</option>
                 <option value="cyclist">🚴 Cyclist / Micro-mobility (45 L/min - Peak Intake)</option>
+                <option value="motorbike">🏍️ Motorbike / Two-Wheeler (32 L/min - Open-Air)</option>
                 <option value="vehicle">🚗 Closed Car / EV (12 L/min - Cabin Filtered)</option>
               </select>
             </div>
 
-            <button id="btnComputeRoutes" class="btn-primary">
-              <span>Compute Clean Route</span>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-            </button>
+            <div style="display: flex; gap: 8px;">
+              <button id="btnComputeRoutes" class="btn-primary" style="flex: 1;">
+                <span>Compute Clean Route</span>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+              </button>
+              <button type="button" id="btnStartNavigation" style="display: none; background: linear-gradient(135deg, #0ea5e9, #0284c7); color: #ffffff; border: none; border-radius: 8px; padding: 0 14px; font-weight: 800; font-size: 0.78rem; cursor: pointer; align-items: center; gap: 6px; box-shadow: 0 4px 14px rgba(14, 165, 233, 0.4); white-space: nowrap;">
+                ▶️ Start
+              </button>
+            </div>
           </div>
 
           <!-- Module 2: Route Comparison & Inhalation Health Impact -->
@@ -194,7 +374,6 @@
 
         <!-- TAB 2: INCIDENT BROADCASTING & URBAN ECO-BUFFER PLANNER -->
         <div id="tab-planner" class="tab-pane">
-          <!-- Module 3: Crowdsourced Micro-Emission Incident & GeoJSON Spatial Store -->
           <div class="panel-card">
             <div class="panel-header" style="justify-content: space-between;">
               <div style="display: flex; align-items: center; gap: 8px;">
@@ -211,8 +390,8 @@
               </div>
             </div>
 
-            <div id="incidentPinStatus" style="display: none; background: rgba(249, 115, 22, 0.1); border-left: 3px solid #f97316; padding: 8px 10px; border-radius: 5px; margin-bottom: 10px; font-size: 0.72rem; color: #fed7aa; line-height: 1.4;">
-              Click anywhere on the map to pin the exact incident location.
+            <div id="incidentPinStatus" style="display: block; background: rgba(148, 163, 184, 0.08); border-left: 3px solid #64748b; padding: 7px 10px; border-radius: 5px; margin-bottom: 10px; font-size: 0.71rem; color: #cbd5e1; line-height: 1.4;">
+              Step 1: Click <b>🎯 Pin on Map</b> above and select the exact incident spot to unlock Broadcast.
             </div>
 
             <div class="form-group">
@@ -224,8 +403,8 @@
                 <option value="Local Boiler / Furnace Smoke">🟣 Local Boiler / Furnace Smoke (Violet Zone)</option>
               </select>
             </div>
-            <button id="btnReportIncident" class="btn-secondary">
-              Broadcast Incident & Deploy Zone
+            <button id="btnReportIncident" class="btn-secondary" disabled style="opacity: 0.45; cursor: not-allowed;">
+              🔒 Pin Location on Map to Enable Broadcast
             </button>
             <div style="display: flex; gap: 8px; margin-top: 8px;">
               <button type="button" id="btnExportGeoJson" style="flex: 1; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); color: #34d399; padding: 7px 10px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; cursor: pointer;">
@@ -237,7 +416,6 @@
             </div>
           </div>
 
-          <!-- Module 4: Municipal Green Buffer Corridor & Urban Planner Simulator -->
           <div class="panel-card">
             <div class="panel-header" style="justify-content: space-between;">
               <div style="display: flex; align-items: center; gap: 8px;">
@@ -282,6 +460,34 @@
     <main class="map-viewport">
       <div id="map"></div>
 
+      <!-- Google Maps-Style Live Turn-by-Turn Navigation Banner -->
+      <div id="liveNavHud" style="display: none; position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 1100; background: rgba(11, 28, 24, 0.96); border: 1.5px solid #10b981; border-radius: 14px; padding: 12px 18px; min-width: 340px; max-width: 460px; box-shadow: 0 14px 34px rgba(0, 0, 0, 0.65); backdrop-filter: blur(10px);">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 14px;">
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <div id="navModeAvatar" style="width: 42px; height: 42px; border-radius: 12px; background: rgba(16, 185, 129, 0.2); border: 1.5px solid #34d399; display: flex; align-items: center; justify-content: center; font-size: 1.45rem;">
+              🚶
+            </div>
+            <div>
+              <div style="font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.06em; color: #34d399; font-weight: 800;">
+                AEROROUTE LIVE NAVIGATION
+              </div>
+              <div id="navInstructionText" style="font-size: 0.92rem; font-weight: 800; color: #f8fafc; margin-top: 1px;">
+                Follow Clean Emerald Corridor
+              </div>
+              <div style="font-size: 0.73rem; color: #cbd5e1; margin-top: 2px; font-family: 'JetBrains Mono', monospace;">
+                <span id="navRemainingDist">-- km</span> • <span id="navRemainingMin">-- min</span> • <span id="navLiveStreetAqi" style="color: #34d399; font-weight: 700;">AQI --</span>
+              </div>
+            </div>
+          </div>
+          <button type="button" id="btnStopNavigation" style="background: rgba(244, 63, 94, 0.18); border: 1px solid rgba(244, 63, 94, 0.5); color: #fb7185; border-radius: 8px; padding: 7px 11px; font-size: 0.74rem; font-weight: 800; cursor: pointer;">
+            ✕ Exit
+          </button>
+        </div>
+        <div style="width: 100%; height: 4px; background: rgba(148, 163, 184, 0.2); border-radius: 99px; margin-top: 10px; overflow: hidden;">
+          <div id="navProgressBar" style="width: 0%; height: 100%; background: linear-gradient(90deg, #10b981, #38bdf8); transition: width 0.15s linear;"></div>
+        </div>
+      </div>
+
       <!-- Floating Wind Vector Indicator HUD (Top-Right) -->
       <div class="map-overlay wind-hud">
         <div class="wind-hud-content">
@@ -305,7 +511,7 @@
           <input type="range" id="timeForecastSlider" min="0" max="3" step="1" value="0" class="forecast-slider" />
         </div>
         <div class="dispersion-hud-sub">
-          Simulates downwind drift & evening traffic buildup.
+          Live hourly wind & AQI trajectory forecast.
         </div>
       </div>
 
@@ -323,12 +529,12 @@
   </div>
 
   <!-- Leaflet JS -->
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   
   <!-- Supabase JS CDN -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.48.1/dist/umd/supabase.min.js"></script>
 
-  <!-- Application Scripts (Absolute Root Paths) -->
+  <!-- Application Scripts -->
   <script src="/js/config.js"></script>
   <script src="/js/supabase-client.js"></script>
   <script src="/js/api.js"></script>

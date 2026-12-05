@@ -1,0 +1,387 @@
+from concurrent.futures import ThreadPoolExecutor
+import math
+import requests
+from osm_graph_builder import haversine_km
+
+MODE_PROFILES = {
+    "pedestrian": {"speed_kmh": 6.2, "ventilation_lpm": 28, "filter": 1.0},
+    "cyclist": {"speed_kmh": 15.8, "ventilation_lpm": 45, "filter": 1.0},
+    "motorbike": {"speed_kmh": 31.0, "ventilation_lpm": 32, "filter": 1.0},
+    "vehicle": {"speed_kmh": 27.5, "ventilation_lpm": 12, "filter": 0.35},
+}
+
+LAND_ENDPOINT_SNAPPING = [
+    ([23.2295, 77.3652], [23.2262, 77.3768]),
+    ([23.2355, 77.3765], [23.2262, 77.3768]),
+    ([23.2310, 77.3680], [23.2262, 77.3768]),
+]
+
+VERIFIED_GREEN_CHAINS = {
+    "bhopal": [
+        [[23.2320, 77.4165], [23.2135, 77.4205], [23.2045, 77.4425]],
+        [[23.2165, 77.4190], [23.2145, 77.3940], [23.2245, 77.3820]],
+        [[23.2610, 77.3940], [23.2465, 77.3845]],
+    ],
+    "mumbai": [
+        [[19.1187, 72.9073], [19.1105, 72.8955]],
+        [[19.1112, 72.9278], [19.0965, 72.9185], [19.0820, 72.9075]],
+        [[19.1445, 72.8840], [19.1240, 72.8745]],
+    ],
+}
+
+
+def _snap_endpoint_to_land(pt: list) -> list:
+    for park_pt, road_pt in LAND_ENDPOINT_SNAPPING:
+        if haversine_km(pt[0], pt[1], park_pt[0], park_pt[1]) < 1.05:
+            return list(road_pt)
+    return pt
+
+
+def _point_in_polygon(lat: float, lng: float, poly: list) -> bool:
+    if not poly or len(poly) < 3:
+        return False
+    inside = False
+    j = len(poly) - 1
+    for i in range(len(poly)):
+        xi, yi = poly[i][0], poly[i][1]
+        xj, yj = poly[j][0], poly[j][1]
+        intersect = ((yi > lng) != (yj > lng)) and (
+            lat < ((xj - xi) * (lng - yi)) / ((yj - yi) or 1e-9) + xi
+        )
+        if intersect:
+            inside = not inside
+        j = i
+    return inside
+
+
+def _get_active_plume_hazards(
+    hotspots: list, incidents: list, forecast_hour: int, wind_dir: float, wind_spd: float
+) -> list:
+    rad = math.radians(wind_dir)
+    speed_scale = max(0.5, wind_spd / 14.0)
+    drift = forecast_hour * 0.0036 * speed_scale
+    d_lat = math.cos(rad) * drift
+    d_lng = math.sin(rad) * drift
+
+    hazards = []
+    for h in hotspots:
+        h_aqi = float(h.get("effectiveAqi", h.get("aqi", 160)))
+        if h_aqi > 110:
+            hazards.append(
+                {
+                    "lat": float(h["coords"][0]) + d_lat,
+                    "lng": float(h["coords"][1]) + d_lng,
+                    "radius_km": (float(h.get("radius", 950)) + forecast_hour * 130.0) / 1000.0,
+                    "aqi": h_aqi,
+                }
+            )
+
+    for inc in incidents:
+        hazards.append(
+            {
+                "lat": float(inc["lat"]),
+                "lng": float(inc["lng"]),
+                "radius_km": float(inc.get("radiusMeters", 750)) / 1000.0,
+                "aqi": 265.0,
+            }
+        )
+    return hazards
+
+
+def _evaluate_point_aqi(
+    lat: float,
+    lng: float,
+    hazards: list,
+    green_buffers: list,
+    sim_buffers: list,
+) -> tuple:
+    aqi = 82.0
+    hazard_exposure_score = 0.0
+
+    for h in hazards:
+        dist = haversine_km(lat, lng, h["lat"], h["lng"])
+        rad_km = h["radius_km"]
+        if dist <= rad_km:
+            penetration = 1.0 - (dist / max(0.05, rad_km))
+            hazard_exposure_score += (1.0 + penetration * 2.2) * (h["aqi"] / 100.0)
+        if dist < rad_km * 1.65:
+            influence = max(0.0, 1.0 - dist / (rad_km * 1.65))
+            core_mult = 1.95 if dist <= rad_km else 0.85
+            aqi += max(0.0, h["aqi"] - 75.0) * (influence ** 1.15) * core_mult
+
+    for buf in green_buffers:
+        if _point_in_polygon(lat, lng, buf.get("coords", [])):
+            aqi *= 0.62
+            hazard_exposure_score -= 0.5
+
+    for sbuf in sim_buffers:
+        dist = haversine_km(lat, lng, float(sbuf["lat"]), float(sbuf["lng"]))
+        if dist <= 1.35:
+            aqi *= 0.64
+            hazard_exposure_score -= 0.5
+
+    return max(34.0, min(440.0, aqi)), hazard_exposure_score
+
+
+def _query_osrm_routes(waypoints: list) -> list:
+    coord_str = ";".join(f"{lng},{lat}" for lat, lng in waypoints)
+    url = (
+        f"https://router.project-osrm.org/route/v1/driving/{coord_str}"
+        f"?alternatives=true&overview=full&geometries=geojson"
+    )
+    try:
+        resp = requests.get(url, timeout=3.5)
+        if resp.status_code == 200:
+            data = resp.json()
+            results = []
+            for rt in data.get("routes", []):
+                path = [[lat, lng] for lng, lat in rt["geometry"]["coordinates"]]
+                dist_km = max(0.4, round(rt["distance"] / 1000.0, 2))
+                results.append({"path": path, "distanceKm": dist_km})
+            return results
+    except Exception:
+        pass
+    return []
+
+
+def _densify_path(path: list, step_km: float = 0.12) -> list:
+    if len(path) < 2:
+        return path
+    dense = [path[0]]
+    for i in range(len(path) - 1):
+        p1, p2 = path[i], path[i + 1]
+        seg_d = haversine_km(p1[0], p1[1], p2[0], p2[1])
+        if seg_d > step_km:
+            steps = min(25, int(seg_d / step_km))
+            for s in range(1, steps):
+                t = s / steps
+                dense.append([p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t])
+        dense.append(p2)
+    return dense
+
+
+def _build_candidate_waypoint_sets(
+    city_key: str,
+    origin: list,
+    dest: list,
+    fastest_path: list,
+    hazards: list,
+    green_buffers: list,
+    sim_buffers: list,
+) -> list:
+    d_lat = dest[0] - origin[0]
+    d_lng = dest[1] - origin[1]
+    seg_len = math.sqrt(d_lat * d_lat + d_lng * d_lng) or 1.0
+    u_along = (d_lat / seg_len, d_lng / seg_len)
+    perp_left = (-d_lng / seg_len, d_lat / seg_len)
+    perp_right = (d_lng / seg_len, -d_lat / seg_len)
+
+    waypoint_sets = []
+    direct_km = max(0.8, haversine_km(origin[0], origin[1], dest[0], dest[1]))
+
+    for chain in VERIFIED_GREEN_CHAINS.get(city_key, []):
+        d_fwd = haversine_km(origin[0], origin[1], chain[0][0], chain[0][1]) + haversine_km(
+            chain[-1][0], chain[-1][1], dest[0], dest[1]
+        )
+        d_rev = haversine_km(origin[0], origin[1], chain[-1][0], chain[-1][1]) + haversine_km(
+            chain[0][0], chain[0][1], dest[0], dest[1]
+        )
+        ordered = chain if d_fwd <= d_rev else list(reversed(chain))
+        via_km = haversine_km(origin[0], origin[1], ordered[0][0], ordered[0][1]) + haversine_km(
+            ordered[-1][0], ordered[-1][1], dest[0], dest[1]
+        )
+        if via_km <= direct_km * 1.65:
+            waypoint_sets.append(ordered)
+
+    dense_fastest = _densify_path(fastest_path, 0.15)
+    trim = max(1, len(dense_fastest) // 12)
+    interior_pts = dense_fastest[trim:-trim] if len(dense_fastest) > trim * 2 else dense_fastest
+
+    hit_hazards = []
+    for h in hazards:
+        min_d = min(haversine_km(p[0], p[1], h["lat"], h["lng"]) for p in interior_pts)
+        d_orig = haversine_km(origin[0], origin[1], h["lat"], h["lng"])
+        d_dest = haversine_km(dest[0], dest[1], h["lat"], h["lng"])
+        if min_d < h["radius_km"] * 1.15 and d_orig > h["radius_km"] * 0.75 and d_dest > h["radius_km"] * 0.75:
+            prog = haversine_km(origin[0], origin[1], h["lat"], h["lng"])
+            hit_hazards.append((prog, h))
+
+    hit_hazards.sort(key=lambda item: item[0])
+
+    for mult in (1.35, 1.75):
+        for perp in (perp_left, perp_right):
+            chain = []
+            for _, h in hit_hazards[:2]:
+                r_deg = (h["radius_km"] * mult) / 111.0
+                t_deg = (h["radius_km"] * 0.55) / 111.0
+                wp_entry = [
+                    h["lat"] + perp[0] * r_deg - u_along[0] * t_deg,
+                    h["lng"] + perp[1] * r_deg - u_along[1] * t_deg,
+                ]
+                wp_exit = [
+                    h["lat"] + perp[0] * r_deg + u_along[0] * t_deg,
+                    h["lng"] + perp[1] * r_deg + u_along[1] * t_deg,
+                ]
+                for wp in (wp_entry, wp_exit):
+                    if (
+                        haversine_km(wp[0], wp[1], origin[0], origin[1]) > 0.35
+                        and haversine_km(wp[0], wp[1], dest[0], dest[1]) > 0.35
+                    ):
+                        chain.append(wp)
+            if chain:
+                waypoint_sets.append(chain[:3])
+
+    for sb in sim_buffers:
+        c_lat, c_lng = float(sb["lat"]), float(sb["lng"])
+        via_km = haversine_km(origin[0], origin[1], c_lat, c_lng) + haversine_km(c_lat, c_lng, dest[0], dest[1])
+        if via_km <= direct_km * 1.65:
+            waypoint_sets.append([[c_lat, c_lng]])
+
+    return waypoint_sets[:6]
+
+
+def _score_smooth_corridor(
+    cand: dict,
+    mode: str,
+    hazards: list,
+    green_buffers: list,
+    sim_buffers: list,
+) -> dict:
+    path = cand["path"]
+    dist_km = cand["distanceKm"]
+    profile = MODE_PROFILES.get(mode, MODE_PROFILES["pedestrian"])
+    duration_min = max(3, round((dist_km / profile["speed_kmh"]) * 60.0))
+
+    dense = _densify_path(path, 0.12)
+    aqis = []
+    exposures = []
+    for lat, lng in dense:
+        pt_aqi, exp_score = _evaluate_point_aqi(lat, lng, hazards, green_buffers, sim_buffers)
+        aqis.append(pt_aqi)
+        exposures.append(exp_score)
+
+    mean_aqi = round(sum(aqis) / max(1, len(aqis)))
+    trim = max(1, len(exposures) // 10)
+    interior_exp = exposures[trim:-trim] if len(exposures) > trim * 2 else exposures
+    total_hazard_exposure = sum(max(0.0, e) for e in interior_exp)
+
+    pm25_ug_m3 = mean_aqi * 0.72
+    inhaled_ug = round(
+        pm25_ug_m3 * (profile["ventilation_lpm"] / 1000.0) * duration_min * profile["filter"],
+        1,
+    )
+    cigarettes = round(inhaled_ug / 22.0, 1)
+
+    return {
+        "path": path,
+        "distanceKm": round(dist_km, 1),
+        "durationMin": duration_min,
+        "meanAqi": int(mean_aqi),
+        "hazardExposure": round(total_hazard_exposure, 2),
+        "inhaledUg": inhaled_ug,
+        "cigarettes": cigarettes,
+    }
+
+
+def _path_overlap_ratio(path_a: list, path_b: list) -> float:
+    if len(path_a) < 4 or len(path_b) < 4:
+        return 0.0
+    sub_a = _densify_path(path_a, 0.25)
+    sub_b = _densify_path(path_b, 0.25)
+
+    trim = max(1, len(sub_b) // 8)
+    interior = sub_b[trim:-trim] if len(sub_b) > trim * 2 else sub_b
+    if not interior:
+        return 0.0
+
+    close = sum(
+        1
+        for b_lat, b_lng in interior
+        if any(haversine_km(b_lat, b_lng, a_lat, a_lng) < 0.12 for a_lat, a_lng in sub_a)
+    )
+    return close / len(interior)
+
+
+def compute_optimal_corridors(payload: dict) -> dict:
+    city_key = (payload.get("city") or "bhopal").lower()
+    raw_origin = [float(payload["originCoords"][0]), float(payload["originCoords"][1])]
+    raw_dest = [float(payload["destCoords"][0]), float(payload["destCoords"][1])]
+    origin = _snap_endpoint_to_land(raw_origin)
+    dest = _snap_endpoint_to_land(raw_dest)
+
+    mode = payload.get("mode") or "pedestrian"
+    forecast_hour = int(payload.get("forecastHour", 0))
+    wind = payload.get("wind") or {"directionDeg": 135, "speedKmh": 14}
+    wind_dir = float(wind.get("directionDeg", 135))
+    wind_spd = float(wind.get("speedKmh", 14))
+    hotspots = payload.get("hotspots") or []
+    incidents = payload.get("incidents") or []
+    green_buffers = payload.get("greenBuffers") or []
+    sim_buffers = payload.get("simulatedBuffers") or []
+
+    hazards = _get_active_plume_hazards(hotspots, incidents, forecast_hour, wind_dir, wind_spd)
+
+    raw_candidates = _query_osrm_routes([origin, dest])
+    if not raw_candidates:
+        direct_km = max(0.8, round(haversine_km(origin[0], origin[1], dest[0], dest[1]) * 1.2, 2))
+        raw_candidates = [{"path": [origin, dest], "distanceKm": direct_km}]
+
+    scored_direct = [
+        _score_smooth_corridor(c, mode, hazards, green_buffers, sim_buffers)
+        for c in raw_candidates
+    ]
+    fastest = sorted(scored_direct, key=lambda c: c["distanceKm"])[0]
+
+    bypass_wp_sets = _build_candidate_waypoint_sets(
+        city_key, origin, dest, fastest["path"], hazards, green_buffers, sim_buffers
+    )
+    all_candidates = list(scored_direct)
+
+    if bypass_wp_sets:
+        with ThreadPoolExecutor(max_workers=min(4, len(bypass_wp_sets))) as pool_exec:
+            futures = [pool_exec.submit(_query_osrm_routes, [origin, *wp_list, dest]) for wp_list in bypass_wp_sets]
+            for fut in futures:
+                for c in fut.result():
+                    all_candidates.append(_score_smooth_corridor(c, mode, hazards, green_buffers, sim_buffers))
+
+    max_clean_km = round(fastest["distanceKm"] * 1.32 + 0.4, 2)
+    distinct_alts = [
+        c
+        for c in all_candidates
+        if c is not fastest
+        and c["distanceKm"] <= max_clean_km
+        and _path_overlap_ratio(fastest["path"], c["path"]) < 0.72
+    ]
+
+    strict_healthy = [
+        c
+        for c in distinct_alts
+        if c["inhaledUg"] < fastest["inhaledUg"] * 0.94 and c["meanAqi"] < fastest["meanAqi"]
+    ]
+    partial_healthy = [c for c in distinct_alts if c["meanAqi"] < fastest["meanAqi"]]
+    pool = strict_healthy if strict_healthy else (partial_healthy if partial_healthy else distinct_alts)
+
+    if pool:
+        green = sorted(
+            pool,
+            key=lambda c: (c["inhaledUg"], c["hazardExposure"], c["meanAqi"]),
+        )[0]
+    else:
+        green = dict(fastest)
+
+    fastest.pop("hazardExposure", None)
+    green.pop("hazardExposure", None)
+
+    reduction_pct = 0
+    if fastest["inhaledUg"] > 0 and green["inhaledUg"] < fastest["inhaledUg"]:
+        reduction_pct = max(
+            1,
+            round(((fastest["inhaledUg"] - green["inhaledUg"]) / fastest["inhaledUg"]) * 100),
+        )
+    green["inhalationReduction"] = reduction_pct
+
+    return {
+        "fastest": fastest,
+        "green": green,
+        "graphSource": "OSRM_TANGENT_BYPASS",
+    }
