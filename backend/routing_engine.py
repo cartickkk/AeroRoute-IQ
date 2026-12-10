@@ -43,10 +43,11 @@ def _point_in_polygon(lat: float, lng: float, poly: list) -> bool:
     inside = False
     j = len(poly) - 1
     for i in range(len(poly)):
-        xi, yi = poly[i][0], poly[i][1]
-        xj, yj = poly[j][0], poly[j][1]
-        intersect = ((yi > lng) != (yj > lng)) and (
-            lat < ((xj - xi) * (lng - yi)) / ((yj - yi) or 1e-9) + xi
+        # Polygon vertices are [lat, lng]; cast ray along longitude (y) for latitude y=lat
+        lat_i, lng_i = poly[i][0], poly[i][1]
+        lat_j, lng_j = poly[j][0], poly[j][1]
+        intersect = ((lat_i > lat) != (lat_j > lat)) and (
+            lng < ((lng_j - lng_i) * (lat - lat_i)) / ((lat_j - lat_i) or 1e-9) + lng_i
         )
         if intersect:
             inside = not inside
@@ -164,11 +165,11 @@ def _build_candidate_waypoint_sets(
     city_key: str,
     origin: list,
     dest: list,
-    fastest_path: list,
+    shortest_path: list,
     hazards: list,
     green_buffers: list,
     sim_buffers: list,
-) -> list:
+) -> tuple:
     d_lat = dest[0] - origin[0]
     d_lng = dest[1] - origin[1]
     seg_len = math.sqrt(d_lat * d_lat + d_lng * d_lng) or 1.0
@@ -176,7 +177,8 @@ def _build_candidate_waypoint_sets(
     perp_left = (-d_lng / seg_len, d_lat / seg_len)
     perp_right = (d_lng / seg_len, -d_lat / seg_len)
 
-    waypoint_sets = []
+    clean_wp_sets = []
+    polluted_wp_sets = []
     direct_km = max(0.8, haversine_km(origin[0], origin[1], dest[0], dest[1]))
 
     for chain in VERIFIED_GREEN_CHAINS.get(city_key, []):
@@ -191,12 +193,22 @@ def _build_candidate_waypoint_sets(
             ordered[-1][0], ordered[-1][1], dest[0], dest[1]
         )
         if via_km <= direct_km * 1.65:
-            waypoint_sets.append(ordered)
+            clean_wp_sets.append(ordered)
 
-    dense_fastest = _densify_path(fastest_path, 0.15)
-    trim = max(1, len(dense_fastest) // 12)
-    interior_pts = dense_fastest[trim:-trim] if len(dense_fastest) > trim * 2 else dense_fastest
+    dense_shortest = _densify_path(shortest_path, 0.15)
+    trim = max(1, len(dense_shortest) // 12)
+    interior_pts = dense_shortest[trim:-trim] if len(dense_shortest) > trim * 2 else dense_shortest
 
+    # 1. Waypoints that steer through high-AQI hazards (for accurate polluted route comparison)
+    top_hazards = sorted(hazards, key=lambda h: h["aqi"], reverse=True)
+    for h in top_hazards[:2]:
+        if (
+            haversine_km(h["lat"], h["lng"], origin[0], origin[1]) > 0.35
+            and haversine_km(h["lat"], h["lng"], dest[0], dest[1]) > 0.35
+        ):
+            polluted_wp_sets.append([[h["lat"], h["lng"]]])
+
+    # 2. Tangent bypass waypoints around hazards intersected by the shortest corridor
     hit_hazards = []
     for h in hazards:
         min_d = min(haversine_km(p[0], p[1], h["lat"], h["lng"]) for p in interior_pts)
@@ -229,15 +241,15 @@ def _build_candidate_waypoint_sets(
                     ):
                         chain.append(wp)
             if chain:
-                waypoint_sets.append(chain[:3])
+                clean_wp_sets.append(chain[:3])
 
     for sb in sim_buffers:
         c_lat, c_lng = float(sb["lat"]), float(sb["lng"])
         via_km = haversine_km(origin[0], origin[1], c_lat, c_lng) + haversine_km(c_lat, c_lng, dest[0], dest[1])
         if via_km <= direct_km * 1.65:
-            waypoint_sets.append([[c_lat, c_lng]])
+            clean_wp_sets.append([[c_lat, c_lng]])
 
-    return waypoint_sets[:6]
+    return clean_wp_sets[:6], polluted_wp_sets[:2]
 
 
 def _score_smooth_corridor(
@@ -330,27 +342,47 @@ def compute_optimal_corridors(payload: dict) -> dict:
         _score_smooth_corridor(c, mode, hazards, green_buffers, sim_buffers)
         for c in raw_candidates
     ]
-    fastest = sorted(scored_direct, key=lambda c: c["distanceKm"])[0]
+    shortest = sorted(scored_direct, key=lambda c: c["distanceKm"])[0]
 
-    bypass_wp_sets = _build_candidate_waypoint_sets(
-        city_key, origin, dest, fastest["path"], hazards, green_buffers, sim_buffers
+    clean_wp_sets, polluted_wp_sets = _build_candidate_waypoint_sets(
+        city_key, origin, dest, shortest["path"], hazards, green_buffers, sim_buffers
     )
-    all_candidates = list(scored_direct)
 
-    if bypass_wp_sets:
-        with ThreadPoolExecutor(max_workers=min(4, len(bypass_wp_sets))) as pool_exec:
-            futures = [pool_exec.submit(_query_osrm_routes, [origin, *wp_list, dest]) for wp_list in bypass_wp_sets]
-            for fut in futures:
+    polluted_candidates = list(scored_direct)
+    clean_candidates = list(scored_direct)
+
+    wp_jobs = [("clean", wps) for wps in clean_wp_sets] + [("polluted", wps) for wps in polluted_wp_sets]
+    if wp_jobs:
+        with ThreadPoolExecutor(max_workers=min(5, len(wp_jobs))) as pool_exec:
+            future_map = {
+                pool_exec.submit(_query_osrm_routes, [origin, *wps, dest]): bucket
+                for bucket, wps in wp_jobs
+            }
+            for fut, bucket in future_map.items():
                 for c in fut.result():
-                    all_candidates.append(_score_smooth_corridor(c, mode, hazards, green_buffers, sim_buffers))
+                    scored = _score_smooth_corridor(c, mode, hazards, green_buffers, sim_buffers)
+                    clean_candidates.append(scored)
+                    if bucket == "polluted":
+                        polluted_candidates.append(scored)
 
-    max_clean_km = round(fastest["distanceKm"] * 1.32 + 0.4, 2)
+    max_plausible_km = round(shortest["distanceKm"] * 1.35 + 0.45, 2)
+
+    # Select the most polluted realistic route (highest exposure / mean AQI within plausible detour)
+    plausible_polluted = [
+        c for c in polluted_candidates if c["distanceKm"] <= max_plausible_km
+    ] or polluted_candidates
+    fastest = sorted(
+        plausible_polluted,
+        key=lambda c: (-c["hazardExposure"], -c["meanAqi"], -c["inhaledUg"], c["distanceKm"]),
+    )[0]
+
+    # Select the cleanest distinct route (lowest inhaled dose / exposure, not overlapping polluted path)
     distinct_alts = [
         c
-        for c in all_candidates
+        for c in clean_candidates
         if c is not fastest
-        and c["distanceKm"] <= max_clean_km
-        and _path_overlap_ratio(fastest["path"], c["path"]) < 0.72
+        and c["distanceKm"] <= max_plausible_km
+        and _path_overlap_ratio(fastest["path"], c["path"]) < 0.68
     ]
 
     strict_healthy = [
@@ -383,5 +415,5 @@ def compute_optimal_corridors(payload: dict) -> dict:
     return {
         "fastest": fastest,
         "green": green,
-        "graphSource": "OSRM_TANGENT_BYPASS",
+        "graphSource": "OSRM_EXPOSURE_DUAL_SOLVER",
     }

@@ -360,24 +360,32 @@ const API = {
     const directRoutes = await this._queryOsrmWaypoints([originCoords, destCoords]);
     if (directRoutes.length === 0) throw new Error('OSRM backup unavailable');
 
+    const hazards = (requestBody?.hotspots || []).filter(h => (h.effectiveAqi || h.aqi) > 115);
+
     const scoreCandidate = (cand) => {
       const durationMin = Math.max(3, Math.round((cand.distanceKm / speedKmh) * 60));
       const meanAqi = typeof computePathMeanAqi === 'function'
         ? computePathMeanAqi(cand.path, false)
         : 145;
+      const hazardScore = hazards.reduce((acc, h) => {
+        const rKm = (h.radius || 950) / 1000;
+        const hits = cand.path.filter(p => calcDistanceKm(p[0], p[1], h.coords[0], h.coords[1]) <= rKm).length;
+        return acc + hits * ((h.effectiveAqi || h.aqi) / 100);
+      }, 0);
       const inhaledUg = Math.round((meanAqi * 0.72) * (ventLpm / 1000) * durationMin * filter * 10) / 10;
       return {
         path: cand.path,
         distanceKm: cand.distanceKm,
         durationMin,
         meanAqi,
+        hazardScore,
         inhaledUg,
         cigarettes: Math.round((inhaledUg / 22) * 10) / 10
       };
     };
 
     const scoredDirect = directRoutes.map(scoreCandidate);
-    const fastest = [...scoredDirect].sort((a, b) => a.distanceKm - b.distanceKm)[0];
+    const shortest = [...scoredDirect].sort((a, b) => a.distanceKm - b.distanceKm)[0];
 
     const dLat = destCoords[0] - originCoords[0];
     const dLng = destCoords[1] - originCoords[1];
@@ -386,17 +394,19 @@ const API = {
     const perpLeft = [-dLng / len, dLat / len];
     const perpRight = [dLng / len, -dLat / len];
 
-    const wpSets = [];
-    const hazards = (requestBody?.hotspots || []).filter(h => (h.effectiveAqi || h.aqi) > 115);
+    const cleanWpSets = [];
+    const pollutedWpSets = [];
 
-    hazards.forEach(h => {
+    const topHazards = [...hazards].sort((a, b) => (b.effectiveAqi || b.aqi) - (a.effectiveAqi || a.aqi));
+    topHazards.slice(0, 2).forEach(h => {
+      pollutedWpSets.push([h.coords]);
       const rKm = (h.radius || 950) / 1000;
-      const minD = Math.min(...fastest.path.map(p => calcDistanceKm(p[0], p[1], h.coords[0], h.coords[1])));
+      const minD = Math.min(...shortest.path.map(p => calcDistanceKm(p[0], p[1], h.coords[0], h.coords[1])));
       if (minD < rKm * 1.15) {
         const rDeg = (rKm * 1.55) / 111.0;
         const tDeg = (rKm * 0.6) / 111.0;
         [perpLeft, perpRight].forEach(perp => {
-          wpSets.push([
+          cleanWpSets.push([
             [h.coords[0] + perp[0] * rDeg - uAlong[0] * tDeg, h.coords[1] + perp[1] * rDeg - uAlong[1] * tDeg],
             [h.coords[0] + perp[0] * rDeg + uAlong[0] * tDeg, h.coords[1] + perp[1] * rDeg + uAlong[1] * tDeg]
           ]);
@@ -408,30 +418,52 @@ const API = {
       if (Array.isArray(buf.coords) && buf.coords.length > 0) {
         const cLat = buf.coords.reduce((s, p) => s + p[0], 0) / buf.coords.length;
         const cLng = buf.coords.reduce((s, p) => s + p[1], 0) / buf.coords.length;
-        wpSets.push([[cLat, cLng]]);
+        cleanWpSets.push([[cLat, cLng]]);
       }
     });
 
     const midLat = (originCoords[0] + destCoords[0]) / 2;
     const midLng = (originCoords[1] + destCoords[1]) / 2;
     const offset = Math.min(0.014, Math.max(0.006, len * 0.28));
-    wpSets.push([[midLat + perpLeft[0] * offset, midLng + perpLeft[1] * offset]]);
-    wpSets.push([[midLat + perpRight[0] * offset, midLng + perpRight[1] * offset]]);
+    cleanWpSets.push([[midLat + perpLeft[0] * offset, midLng + perpLeft[1] * offset]]);
+    cleanWpSets.push([[midLat + perpRight[0] * offset, midLng + perpRight[1] * offset]]);
+
+    const allWpJobs = [
+      ...cleanWpSets.slice(0, 5).map(wps => ({ bucket: 'clean', wps })),
+      ...pollutedWpSets.map(wps => ({ bucket: 'polluted', wps }))
+    ];
 
     const altResults = await Promise.all(
-      wpSets.slice(0, 6).map(wps => this._queryOsrmWaypoints([originCoords, ...wps, destCoords]))
+      allWpJobs.map(async job => ({
+        bucket: job.bucket,
+        routes: await this._queryOsrmWaypoints([originCoords, ...job.wps, destCoords])
+      }))
     );
-    const allScored = [...scoredDirect, ...altResults.flat().map(scoreCandidate)];
 
-    const maxKm = fastest.distanceKm * 1.32 + 0.4;
+    const allScored = [...scoredDirect];
+    const pollutedPool = [...scoredDirect];
+
+    altResults.forEach(entry => {
+      entry.routes.forEach(rt => {
+        const sc = scoreCandidate(rt);
+        allScored.push(sc);
+        if (entry.bucket === 'polluted') pollutedPool.push(sc);
+      });
+    });
+
+    const maxKm = shortest.distanceKm * 1.35 + 0.45;
+    const plausiblePolluted = pollutedPool.filter(c => c.distanceKm <= maxKm);
+    const fastest = (plausiblePolluted.length > 0 ? plausiblePolluted : pollutedPool)
+      .sort((a, b) => (b.hazardScore - a.hazardScore) || (b.meanAqi - a.meanAqi) || (b.inhaledUg - a.inhaledUg))[0];
+
     const alts = allScored.filter(c => c !== fastest && c.distanceKm <= maxKm);
     const healthy = alts.filter(c => c.inhaledUg < fastest.inhaledUg);
     const pool = healthy.length > 0 ? healthy : alts;
 
-    const green = pool.sort((a, b) => (a.inhaledUg - b.inhaledUg) || (a.meanAqi - b.meanAqi))[0] || { ...fastest };
-    return { fastest, green, graphSource: 'OSRM_CLIENT_TANGENT_BYPASS' };
+    const green = pool.sort((a, b) => (a.inhaledUg - b.inhaledUg) || (a.meanAqi - b.meanAqi))[0] || { ...shortest };
+    return { fastest, green, graphSource: 'OSRM_CLIENT_DUAL_SOLVER' };
   },
-
+  
   async buildDynamicCorridorsFromCoords(originCoords, destCoords, commuterMode = 'pedestrian') {
     const activeCity = window.CONFIG?.ACTIVE_CITY || 'bhopal';
     const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
