@@ -210,7 +210,40 @@
   font-weight: 700;
 }
 
-/* Forecast Slider */
+/* Forecast Slider & Bottom-Left Dispersion HUD */
+.dispersion-hud {
+  position: absolute;
+  bottom: 20px;
+  left: 20px;
+  z-index: 900;
+  width: 230px;
+  background: rgba(15, 21, 28, 0.9);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  box-shadow: var(--shadow-card);
+}
+
+.dispersion-hud-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dispersion-hud-title {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.dispersion-hud-sub {
+  font-size: 0.62rem;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
 .slider-row {
   display: flex;
   align-items: center;

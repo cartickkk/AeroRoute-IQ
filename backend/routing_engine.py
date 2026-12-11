@@ -59,30 +59,55 @@ def _get_active_plume_hazards(
     hotspots: list, incidents: list, forecast_hour: int, wind_dir: float, wind_spd: float
 ) -> list:
     rad = math.radians(wind_dir)
-    speed_scale = max(0.5, wind_spd / 14.0)
-    drift = forecast_hour * 0.0036 * speed_scale
-    d_lat = math.cos(rad) * drift
-    d_lng = math.sin(rad) * drift
+    d_lat = math.cos(rad)
+    d_lng = math.sin(rad)
+    perp_rad = rad + (math.pi / 2.0)
+    p_lat = math.cos(perp_rad)
+    p_lng = math.sin(perp_rad)
+
+    speed_scale = max(0.45, min(1.8, wind_spd / 14.0))
+    shift_km = forecast_hour * 0.28 * speed_scale
 
     hazards = []
     for h in hotspots:
         h_aqi = float(h.get("effectiveAqi", h.get("aqi", 160)))
-        if h_aqi > 110:
+        if h_aqi > 105:
+            base_lat = float(h["coords"][0])
+            base_lng = float(h["coords"][1])
+            cos_lat = max(0.25, math.cos(math.radians(base_lat)))
+            src_lat = base_lat + (d_lat * shift_km) / 111.0
+            src_lng = base_lng + (d_lng * shift_km) / (111.0 * cos_lat)
+            rad_km = float(h.get("radius", 950)) / 1000.0
             hazards.append(
                 {
-                    "lat": float(h["coords"][0]) + d_lat,
-                    "lng": float(h["coords"][1]) + d_lng,
-                    "radius_km": (float(h.get("radius", 950)) + forecast_hour * 130.0) / 1000.0,
+                    "lat": src_lat,
+                    "lng": src_lng,
+                    "cos_lat": cos_lat,
+                    "d_lat": d_lat,
+                    "d_lng": d_lng,
+                    "p_lat": p_lat,
+                    "p_lng": p_lng,
+                    "radius_km": rad_km,
+                    "plume_len_km": rad_km * (1.1 + forecast_hour * 0.65 * speed_scale),
                     "aqi": h_aqi,
                 }
             )
 
     for inc in incidents:
+        lat = float(inc["lat"])
+        lng = float(inc["lng"])
+        rad_km = float(inc.get("radiusMeters", 750)) / 1000.0
         hazards.append(
             {
-                "lat": float(inc["lat"]),
-                "lng": float(inc["lng"]),
-                "radius_km": float(inc.get("radiusMeters", 750)) / 1000.0,
+                "lat": lat,
+                "lng": lng,
+                "cos_lat": max(0.25, math.cos(math.radians(lat))),
+                "d_lat": d_lat,
+                "d_lng": d_lng,
+                "p_lat": p_lat,
+                "p_lng": p_lng,
+                "radius_km": rad_km,
+                "plume_len_km": rad_km * (1.0 + forecast_hour * 0.45 * speed_scale),
                 "aqi": 265.0,
             }
         )
@@ -96,19 +121,30 @@ def _evaluate_point_aqi(
     green_buffers: list,
     sim_buffers: list,
 ) -> tuple:
-    aqi = 82.0
+    aqi = 80.0
     hazard_exposure_score = 0.0
 
     for h in hazards:
-        dist = haversine_km(lat, lng, h["lat"], h["lng"])
+        dx_km = (lng - h["lng"]) * 111.0 * h["cos_lat"]
+        dy_km = (lat - h["lat"]) * 111.0
+        along_km = dy_km * h["d_lat"] + dx_km * h["d_lng"]
+        cross_km = dy_km * h["p_lat"] + dx_km * h["p_lng"]
+
         rad_km = h["radius_km"]
+        plume_len = h["plume_len_km"]
+        cross_w = rad_km * (0.95 + max(0.0, along_km) * 0.28)
+
+        dist = math.hypot(dx_km, dy_km)
         if dist <= rad_km:
             penetration = 1.0 - (dist / max(0.05, rad_km))
             hazard_exposure_score += (1.0 + penetration * 2.2) * (h["aqi"] / 100.0)
-        if dist < rad_km * 1.65:
-            influence = max(0.0, 1.0 - dist / (rad_km * 1.65))
-            core_mult = 1.95 if dist <= rad_km else 0.85
-            aqi += max(0.0, h["aqi"] - 75.0) * (influence ** 1.15) * core_mult
+            aqi += max(0.0, h["aqi"] - 75.0) * (0.65 + penetration * 1.1)
+        elif -rad_km * 0.6 <= along_km <= plume_len and abs(cross_km) <= cross_w * 1.35:
+            along_factor = max(0.0, 1.0 - max(0.0, along_km) / max(0.2, plume_len))
+            cross_factor = max(0.0, 1.0 - abs(cross_km) / max(0.2, cross_w * 1.35))
+            plume_w = along_factor * cross_factor
+            hazard_exposure_score += plume_w * 1.4 * (h["aqi"] / 100.0)
+            aqi += max(0.0, h["aqi"] - 75.0) * plume_w * 0.95
 
     for buf in green_buffers:
         if _point_in_polygon(lat, lng, buf.get("coords", [])):

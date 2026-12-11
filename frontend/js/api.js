@@ -132,6 +132,15 @@ const API = {
     }
   },
 
+  getDiurnalRushFactor(hourOffset = 0) {
+    const hr = (new Date().getHours() + hourOffset) % 24;
+    // Morning (8-10h) and evening (18-21h) traffic/emission peaks
+    if ((hr >= 8 && hr <= 10) || (hr >= 18 && hr <= 21)) return 1.14;
+    if (hr >= 12 && hr <= 16) return 0.92;
+    if (hr >= 1 && hr <= 5) return 0.84;
+    return 1.0;
+  },
+
   async getLiveCityForecast(cityKey = 'bhopal') {
     const cityCfg = window.CONFIG?.CITIES?.[cityKey] || window.CONFIG?.CITIES?.bhopal;
     const hotspots = cityCfg.hotspots || [];
@@ -166,16 +175,30 @@ const API = {
 
       const centerAir = airList[0]?.hourly || {};
       const aBaseIdx = this.findCurrentHourIndex(centerAir.time);
+      const baseRegionalAqi = Number(centerAir.us_aqi?.[aBaseIdx] ?? 110);
 
       const dynamicHotspots = hotspots.map((spot, i) => {
         const locAir = airList[i + 1]?.hourly || centerAir;
         const locIdx = this.findCurrentHourIndex(locAir.time);
-        const microFactor = spot.aqi >= 240 ? 1.55 : spot.aqi >= 190 ? 1.32 : spot.aqi >= 150 ? 1.15 : 0.42;
+        const isCleanZone = spot.aqi <= 75;
 
         const forecastAqi = [0, 1, 2, 3].map(hrOffset => {
           const tIdx = Math.min((locAir.us_aqi?.length || 1) - 1, locIdx + hrOffset);
-          const liveRegionalAqi = locAir.us_aqi?.[tIdx] ?? spot.aqi;
-          return Math.max(32, Math.min(380, Math.round(liveRegionalAqi * microFactor)));
+          const locRegionalAqi = Number(locAir.us_aqi?.[tIdx] ?? baseRegionalAqi);
+          const windSpd = hourlyWinds[hrOffset]?.speedKmh ?? 14;
+          // Higher wind dilutes local accumulation slightly; calm wind concentrates it
+          const ventilationFactor = Math.max(0.82, Math.min(1.12, 14 / Math.max(6, windSpd)));
+          const rushFactor = this.getDiurnalRushFactor(hrOffset);
+
+          if (isCleanZone) {
+            const cleanBlended = spot.aqi * 0.65 + locRegionalAqi * 0.35;
+            return Math.max(28, Math.min(110, Math.round(cleanBlended * ventilationFactor)));
+          }
+
+          // Anchor 60% to site emission profile, 40% to live regional AQI scale
+          const regionalRatio = Math.max(0.65, Math.min(1.5, locRegionalAqi / 110));
+          const blended = spot.aqi * (0.62 + 0.38 * regionalRatio) * ventilationFactor * rushFactor;
+          return Math.max(55, Math.min(420, Math.round(blended)));
         });
 
         return {
@@ -185,9 +208,9 @@ const API = {
         };
       });
 
-      const liveCityAqi = Math.round(centerAir.us_aqi?.[aBaseIdx] ?? 158);
+      const liveCityAqi = Math.round(baseRegionalAqi);
       const peakLivePm = Math.max(
-        Math.round(centerAir.pm2_5?.[aBaseIdx] ?? 95),
+        Math.round(centerAir.pm2_5?.[aBaseIdx] ?? 65),
         ...dynamicHotspots.map(h => Math.round(h.aqi * 0.68))
       );
       const statusMeta = this.classifyAqiStatus(liveCityAqi);
@@ -207,10 +230,14 @@ const API = {
       const fallbackStatus = await this.getCityStatus(cityKey);
       const statusMeta = this.classifyAqiStatus(fallbackStatus.cityAqi);
 
-      const hourlyWinds = [0, 1, 2, 3].map(hr => this.parseWindVector(14 + hr * 2, (315 + hr * 8) % 360));
+      const hourlyWinds = [0, 1, 2, 3].map((hr, idx) =>
+        this.parseWindVector(14 + idx * 2, (315 + idx * 8) % 360)
+      );
       const dynamicHotspots = hotspots.map(spot => ({
         ...spot,
-        forecastAqi: [0, 1, 2, 3].map(hr => spot.aqi + hr * 12)
+        forecastAqi: [0, 1, 2, 3].map(hr =>
+          Math.round(spot.aqi * this.getDiurnalRushFactor(hr))
+        )
       }));
 
       return {

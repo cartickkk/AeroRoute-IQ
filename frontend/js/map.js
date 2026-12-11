@@ -69,7 +69,19 @@ function isPointInPolygon(lat, lng, polygonCoords) {
   return inside;
 }
 
-function updateWindVector(windObj, forecastHour = 0) {
+function getForecastHour() {
+  const sliderVal = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
+  return Number.isNaN(sliderVal) ? 0 : Math.max(0, Math.min(3, sliderVal));
+}
+
+function refreshHotspotsForCurrentForecast(forecastHour = getForecastHour()) {
+  const hotspots = window.CONFIG?.INITIAL_HOTSPOTS;
+  if (Array.isArray(hotspots)) {
+    renderHotspots(hotspots, forecastHour);
+  }
+}
+
+function updateWindVector(windObj, forecastHour = getForecastHour()) {
   if (windObj) {
     WIND_VECTOR = { ...WIND_VECTOR, ...windObj };
   }
@@ -89,9 +101,7 @@ function updateWindVector(windObj, forecastHour = 0) {
     dirEl.innerText = WIND_VECTOR.label;
   }
 
-  if (window.CONFIG?.INITIAL_HOTSPOTS) {
-    renderHotspots(window.CONFIG.INITIAL_HOTSPOTS, forecastHour);
-  }
+  refreshHotspotsForCurrentForecast(forecastHour);
 }
 
 function getAqiTheme(aqi) {
@@ -147,9 +157,7 @@ function initMap() {
   window.addEventListener('resize', () => mapInstance.invalidateSize(true));
   mapInstance.on('moveend zoomend', () => mapInstance.invalidateSize(false));
 
-  if (window.CONFIG?.INITIAL_HOTSPOTS) {
-    renderHotspots(window.CONFIG.INITIAL_HOTSPOTS, 0);
-  }
+  refreshHotspotsForCurrentForecast(0);
   renderGreenBuffers(true);
   enableMapClickListener();
 }
@@ -360,7 +368,7 @@ function clearRouteLayers() {
   resetClickPins();
 }
 
-function switchMapCity(cityKey, forecastHour = 0) {
+function switchMapCity(cityKey, forecastHour = getForecastHour()) {
   const cityCfg = window.CONFIG?.CITIES?.[cityKey];
   if (!cityCfg || !mapInstance) return;
 
@@ -436,80 +444,127 @@ function renderGreenBuffers(isVisible) {
   });
 }
 
-function renderHotspots(hotspots, forecastHour = 0) {
-  if (!hotspotLayerGroup) return;
-  hotspotLayerGroup.clearLayers();
+function _plumeInfluenceAtPoint(lat, lng, spot, forecastHour = 0) {
+  const mitigated = getMitigatedHotspotAqi(spot, forecastHour);
+  const spotAqi = mitigated.aqi;
 
   const rad = (WIND_VECTOR.directionDeg * Math.PI) / 180;
   const dLatDir = Math.cos(rad);
   const dLngDir = Math.sin(rad);
 
-  const speedScale = Math.max(0.5, WIND_VECTOR.speedKmh / 14);
-  const windDriftFactor = forecastHour * 0.0036 * speedScale;
+  const speedKmh = Math.max(4, WIND_VECTOR.speedKmh || 14);
+  const windFactor = Math.max(0.45, Math.min(1.8, speedKmh / 14));
+  const baseRadKm = (spot.radius || 950) / 1000;
+
+  // Hotzone shifts with forecast hour (+0h to +3h) and wind drift
+  const shiftKm = forecastHour * 0.35 * windFactor;
+  const srcLat = spot.coords[0] + (dLatDir * shiftKm) / 111.0;
+  const cosLat = Math.max(0.25, Math.cos((srcLat * Math.PI) / 180));
+  const srcLng = spot.coords[1] + (dLngDir * shiftKm) / (111.0 * cosLat);
+
+  const radiusKm = baseRadKm * (1 + forecastHour * 0.14 * windFactor);
+  const distKm = haversineKm(lat, lng, srcLat, srcLng);
+  const strength = distKm <= radiusKm * 1.4 ? Math.max(0, 1 - distKm / (radiusKm * 1.4)) : 0;
+
+  return {
+    aqi: spotAqi,
+    reductionPct: mitigated.reductionPct,
+    strength,
+    srcLat,
+    srcLng,
+    radiusKm
+  };
+}
+
+function renderHotspots(hotspots, forecastHour = 0) {
+  if (!hotspotLayerGroup) return;
+  hotspotLayerGroup.clearLayers();
 
   hotspots.forEach(spot => {
-    const mitigated = getMitigatedHotspotAqi(spot, forecastHour);
-    const aqiScaled = mitigated.aqi;
+    const info = _plumeInfluenceAtPoint(spot.coords[0], spot.coords[1], spot, forecastHour);
+    const aqiScaled = info.aqi;
     const theme = getAqiTheme(aqiScaled);
-    const dynamicScale = Math.max(0.85, Math.min(1.45, aqiScaled / Math.max(80, spot.aqi)));
-    const baseRadius = Math.round(spot.radius * dynamicScale + (forecastHour * 130));
+    const dynamicScale = Math.max(0.82, Math.min(1.45, aqiScaled / Math.max(80, spot.aqi)));
+    const coreRadiusM = Math.round((spot.radius || 950) * dynamicScale * (1 + forecastHour * 0.08));
 
-    const shiftedCenter = [
-      spot.coords[0] + dLatDir * windDriftFactor,
-      spot.coords[1] + dLngDir * windDriftFactor
-    ];
-
-    const circle = L.circle(shiftedCenter, {
+    const circle = L.circle([info.srcLat, info.srcLng], {
       color: theme.color,
       fillColor: theme.color,
-      fillOpacity: Math.max(0.18, 0.36 - (forecastHour * 0.04)),
-      radius: baseRadius,
+      fillOpacity: Math.max(0.18, 0.34 - forecastHour * 0.03),
+      radius: coreRadiusM,
       weight: 2
     });
 
-    const mitigationBadge = mitigated.reductionPct > 0
-      ? `<br/><span style="color:#34d399;">🌱 Eco-Buffer Mitigation: <b>-${mitigated.reductionPct}% AQI</b></span>`
+    const mitigationBadge = info.reductionPct > 0
+      ? `<br/><span style="color:#34d399;">🌱 Eco-Buffer Mitigation: <b>-${info.reductionPct}% AQI</b></span>`
       : '';
 
     circle.bindPopup(`
       <div style="font-family: inherit; font-size: 13px; line-height: 1.4;">
         <strong style="color: ${theme.color};">📍 ${spot.name}</strong><br/>
         <span>Category: <b>${theme.label}</b></span><br/>
-        <span>Live Forecast AQI (T+${forecastHour}h): <b>${aqiScaled}</b></span>${mitigationBadge}<br/>
+        <span>Calibrated AQI (T+${forecastHour}h): <b>${aqiScaled}</b></span>${mitigationBadge}<br/>
         <span>Wind Trajectory: <b>${WIND_VECTOR.speedKmh} km/h from ${WIND_VECTOR.label}</b></span>
       </div>
     `);
 
     hotspotLayerGroup.addLayer(circle);
-
-    if (forecastHour > 0) {
-      const plumeTailTip = [
-        shiftedCenter[0] + dLatDir * (windDriftFactor * 2.2),
-        shiftedCenter[1] + dLngDir * (windDriftFactor * 2.2)
-      ];
-
-      const perpRad = rad + Math.PI / 2;
-      const spread = 0.0035 * (baseRadius / 1000);
-
-      const p1 = [
-        shiftedCenter[0] + Math.cos(perpRad) * spread,
-        shiftedCenter[1] + Math.sin(perpRad) * spread
-      ];
-      const p2 = [
-        shiftedCenter[0] - Math.cos(perpRad) * spread,
-        shiftedCenter[1] - Math.sin(perpRad) * spread
-      ];
-
-      const plumePolygon = L.polygon([p1, plumeTailTip, p2], {
-        color: theme.color,
-        fillColor: theme.color,
-        fillOpacity: 0.18,
-        stroke: false
-      });
-
-      hotspotLayerGroup.addLayer(plumePolygon);
-    }
   });
+}
+
+function computePathMeanAqi(pathCoords, isCleanCorridor = false) {
+  if (!Array.isArray(pathCoords) || pathCoords.length === 0) return isCleanCorridor ? 95 : 185;
+
+  const hotspots = window.CONFIG?.INITIAL_HOTSPOTS || [];
+  const greenBuffers = window.CONFIG?.GREEN_BUFFERS || [];
+  const buffersEnabled = document.getElementById('toggleGreenBuffers')?.checked ?? true;
+  const currentHr = getForecastHour();
+
+  const stride = Math.max(1, Math.floor(pathCoords.length / 20));
+  const samples = [];
+  for (let i = 0; i < pathCoords.length; i += stride) {
+    samples.push(pathCoords[i]);
+  }
+  samples.push(pathCoords[pathCoords.length - 1]);
+
+  let totalAqi = 0;
+  samples.forEach(([sLat, sLng]) => {
+    let pointAqi = isCleanCorridor ? 80 : 120;
+
+    hotspots.forEach(spot => {
+      const info = _plumeInfluenceAtPoint(sLat, sLng, spot, currentHr);
+      if (info.strength > 0) {
+        pointAqi += Math.max(0, info.aqi - 80) * info.strength * 0.9;
+      }
+    });
+
+    activeIncidentFeatures.forEach(feat => {
+      const [iLng, iLat] = feat.geometry.coordinates;
+      const distKm = haversineKm(sLat, sLng, iLat, iLng);
+      if (distKm < 1.2) {
+        pointAqi += 45 * (1 - distKm / 1.2);
+      }
+    });
+
+    if (buffersEnabled) {
+      greenBuffers.forEach(buf => {
+        if (isPointInPolygon(sLat, sLng, buf.coords)) {
+          pointAqi *= 0.72;
+        }
+      });
+    }
+
+    simulatedEcoBuffers.forEach(buf => {
+      const distKm = haversineKm(sLat, sLng, buf.coords[0], buf.coords[1]);
+      if (distKm <= 1.4) {
+        pointAqi *= 0.72;
+      }
+    });
+
+    totalAqi += pointAqi;
+  });
+
+  return Math.max(38, Math.min(350, Math.round(totalAqi / samples.length)));
 }
 
 function renderRoutes(fastest, green, labels = {}) {
@@ -840,10 +895,8 @@ function placeSimulatedEcoBuffer(lat, lng) {
     `).openPopup();
   }
 
-  const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
-  if (window.CONFIG?.INITIAL_HOTSPOTS) {
-    renderHotspots(window.CONFIG.INITIAL_HOTSPOTS, currentHr);
-  }
+  const currentHr = getForecastHour();
+  refreshHotspotsForCurrentForecast(currentHr);
 
   const hotspots = window.CONFIG?.INITIAL_HOTSPOTS || [];
   let impactedCount = 0;
@@ -888,10 +941,7 @@ function resetSimulatedEcoBuffers() {
   const statusEl = document.getElementById('ecoPlannerStatus');
   if (statusEl) statusEl.style.display = 'none';
 
-  const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
-  if (window.CONFIG?.INITIAL_HOTSPOTS) {
-    renderHotspots(window.CONFIG.INITIAL_HOTSPOTS, currentHr);
-  }
+  refreshHotspotsForCurrentForecast();
 
   if (typeof recalculateCurrentRouteExposure === 'function') {
     recalculateCurrentRouteExposure();
@@ -999,73 +1049,6 @@ function enableMapClickListener() {
       computeDynamicClickRoutes(clickRouteStart, clickRouteEnd);
     }
   });
-}
-
-function computePathMeanAqi(pathCoords, isCleanCorridor = false) {
-  if (!Array.isArray(pathCoords) || pathCoords.length === 0) return isCleanCorridor ? 95 : 185;
-
-  const hotspots = window.CONFIG?.INITIAL_HOTSPOTS || [];
-  const greenBuffers = window.CONFIG?.GREEN_BUFFERS || [];
-  const buffersEnabled = document.getElementById('toggleGreenBuffers')?.checked ?? true;
-  const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
-
-  const rad = (WIND_VECTOR.directionDeg * Math.PI) / 180;
-  const dLatDir = Math.cos(rad);
-  const dLngDir = Math.sin(rad);
-  const speedScale = Math.max(0.5, WIND_VECTOR.speedKmh / 14);
-  const windDriftFactor = currentHr * 0.0036 * speedScale;
-
-  const stride = Math.max(1, Math.floor(pathCoords.length / 18));
-  const samples = [];
-  for (let i = 0; i < pathCoords.length; i += stride) {
-    samples.push(pathCoords[i]);
-  }
-  samples.push(pathCoords[pathCoords.length - 1]);
-
-  let totalAqi = 0;
-  samples.forEach(([sLat, sLng]) => {
-    let pointAqi = isCleanCorridor ? 82 : 124;
-
-    hotspots.forEach(spot => {
-      const shiftedLat = spot.coords[0] + dLatDir * windDriftFactor;
-      const shiftedLng = spot.coords[1] + dLngDir * windDriftFactor;
-      const distKm = haversineKm(sLat, sLng, shiftedLat, shiftedLng);
-      const radiusKm = ((spot.radius || 1000) + currentHr * 130) / 1000;
-
-      if (distKm < radiusKm * 1.8) {
-        const effectiveSpotAqi = getMitigatedHotspotAqi(spot, currentHr).aqi;
-        const influence = Math.max(0, 1 - distKm / (radiusKm * 1.8));
-        pointAqi += (effectiveSpotAqi - 80) * influence * 0.85;
-      }
-    });
-
-    activeIncidentFeatures.forEach(feat => {
-      const [iLng, iLat] = feat.geometry.coordinates;
-      const distKm = haversineKm(sLat, sLng, iLat, iLng);
-      if (distKm < 1.2) {
-        pointAqi += 45 * (1 - distKm / 1.2);
-      }
-    });
-
-    if (buffersEnabled) {
-      greenBuffers.forEach(buf => {
-        if (isPointInPolygon(sLat, sLng, buf.coords)) {
-          pointAqi *= 0.72;
-        }
-      });
-    }
-
-    simulatedEcoBuffers.forEach(buf => {
-      const distKm = haversineKm(sLat, sLng, buf.coords[0], buf.coords[1]);
-      if (distKm <= 1.4) {
-        pointAqi *= 0.72;
-      }
-    });
-
-    totalAqi += pointAqi;
-  });
-
-  return Math.max(38, Math.min(350, Math.round(totalAqi / samples.length)));
 }
 
 async function computeDynamicClickRoutes(start, end) {
