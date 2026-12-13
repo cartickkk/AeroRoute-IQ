@@ -1,6 +1,7 @@
 window.CONFIG = {
   API_BASE_URL: 'http://127.0.0.1:5000/api',
-  MAKE_WEBHOOK_URL: '',
+  // Paste your exact Make.com Custom Webhook URL below (e.g., 'https://hook.eu1.make.com/xxxxxxxxxxxx')
+  MAKE_WEBHOOK_URL: 'https://hook.eu1.make.com/xq7iotlsa8ra3vx28o4687u3xhcqcbt3',
   ACTIVE_CITY: 'bhopal',
   DEFAULT_CENTER: [23.2465, 77.4185],
   DEFAULT_ZOOM: 13,

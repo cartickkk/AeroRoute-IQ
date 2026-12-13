@@ -1,16 +1,25 @@
 const GEOJSON_STORAGE_KEY = 'aeroroute_incidents_geojson_v1';
 
-// Replace with your Make.com Custom Webhook URL (or set window.AEROROUTE_MAKE_WEBHOOK_URL in config.js)
-const MAKE_WEBHOOK_URL =
-  window.AEROROUTE_MAKE_WEBHOOK_URL ||
-  'https://hook.eu1.make.com/YOUR_WEBHOOK_ID_HERE';
-
 const INCIDENT_COLOR_MAP = {
   'Open Municipal Waste Burning': { color: '#f97316', label: 'Orange Broadcast Zone' },
   'Uncovered Construction Dust Plume': { color: '#eab308', label: 'Amber Broadcast Zone' },
   'Heavy Commercial Diesel Idling': { color: '#ec4899', label: 'Magenta Broadcast Zone' },
   'Local Boiler / Furnace Smoke': { color: '#a855f7', label: 'Violet Broadcast Zone' }
 };
+
+function resolveMakeWebhookUrl(explicitUrl = '') {
+  const candidate = (
+    explicitUrl ||
+    window.CONFIG?.MAKE_WEBHOOK_URL ||
+    window.AEROROUTE_MAKE_WEBHOOK_URL ||
+    ''
+  ).trim();
+
+  if (!candidate || candidate.includes('YOUR_ACTUAL_WEBHOOK_ID') || candidate.includes('YOUR_WEBHOOK_ID_HERE')) {
+    return '';
+  }
+  return candidate;
+}
 
 function calcDistanceKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
@@ -278,25 +287,34 @@ const API = {
     };
   },
 
-  async sendTelegramIncidentAlert(payload, webhookUrl = MAKE_WEBHOOK_URL) {
-    if (!webhookUrl || webhookUrl.includes('YOUR_WEBHOOK_ID_HERE')) {
-      console.warn('Make.com webhook URL is not configured yet.');
+  async sendTelegramIncidentAlert(payload, explicitWebhookUrl = '') {
+    const webhookUrl = resolveMakeWebhookUrl(explicitWebhookUrl);
+    if (!webhookUrl) {
+      console.warn('Make.com webhook URL is not configured in CONFIG.MAKE_WEBHOOK_URL.');
       return { sent: false, reason: 'missing_webhook_url' };
     }
+
+    const latNum = Number(payload.lat);
+    const lngNum = Number(payload.lng);
+    const cityUpper = (payload.city || 'bhopal').toUpperCase();
+    const incidentType = payload.incidentType || 'Open Municipal Waste Burning';
+    const zoneLabel = payload.zoneLabel || 'Orange Broadcast Zone';
+    const reportedAt = payload.reportedAt || new Date().toISOString();
 
     const body = JSON.stringify({
       source: 'AeroRoute IQ',
       incident_id: payload.id || `inc_${Date.now()}`,
       city: payload.city || 'bhopal',
-      incident_type: payload.incidentType || 'Pollution Spike',
-      zone_label: payload.zoneLabel || 'Broadcast Zone',
+      incident_type: incidentType,
+      zone_label: zoneLabel,
       zone_color: payload.zoneColor || '#f97316',
-      latitude: payload.lat,
-      longitude: payload.lng,
+      latitude: latNum,
+      longitude: lngNum,
+      location: payload.locationText || `${latNum.toFixed(4)}° N, ${lngNum.toFixed(4)}° E (${cityUpper})`,
       radius_meters: payload.radiusMeters || 750,
       aqi_penalty: payload.aqiPenalty || 45,
-      reported_at: payload.reportedAt || new Date().toISOString(),
-      message: `🚨 AeroRoute IQ Alert (${(payload.city || 'bhopal').toUpperCase()}): ${payload.incidentType} at ${Number(payload.lat).toFixed(5)}, ${Number(payload.lng).toFixed(5)} (${payload.zoneLabel})`
+      reported_at: reportedAt,
+      message: `🚨 AeroRoute IQ Alert (${cityUpper}): ${incidentType} at ${latNum.toFixed(4)}, ${lngNum.toFixed(4)} [${zoneLabel}]`
     });
 
     try {
@@ -307,8 +325,7 @@ const API = {
         signal: AbortSignal.timeout(6000)
       });
       return { sent: res.ok, status: res.status };
-    } catch (corsOrNetErr) {
-      // Fallback for endpoints/environments that block reading CORS responses
+    } catch (primaryErr) {
       try {
         await fetch(webhookUrl, {
           method: 'POST',
@@ -318,9 +335,9 @@ const API = {
           signal: AbortSignal.timeout(6000)
         });
         return { sent: true, mode: 'no-cors' };
-      } catch (err) {
-        console.warn('Make.com webhook delivery failed:', err?.message || corsOrNetErr?.message);
-        return { sent: false, error: err?.message || corsOrNetErr?.message };
+      } catch (fallbackErr) {
+        console.warn('Make.com webhook delivery failed:', fallbackErr?.message || primaryErr?.message);
+        return { sent: false, error: fallbackErr?.message || primaryErr?.message };
       }
     }
   },
@@ -353,7 +370,6 @@ const API = {
     collection.metadata.generatedAt = reportedAt;
     localStorage.setItem(GEOJSON_STORAGE_KEY, JSON.stringify(collection));
 
-    // 1. Optional Supabase sync (isolated so 404/network errors never block Telegram alerts)
     let syncedToSupabase = false;
     const client = window.supabaseClient;
     if (client && typeof client.from === 'function') {
@@ -373,9 +389,8 @@ const API = {
       }
     }
 
-    // 2. Always trigger Make.com -> Telegram webhook independently
     let alertedTelegram = false;
-    if (extraOptions.sendAlert !== false) {
+    if (extraOptions.sendAlert === true) {
       const alertResult = await this.sendTelegramIncidentAlert(
         {
           id,

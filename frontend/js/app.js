@@ -52,11 +52,15 @@ let selectedDestPlace = null;
 let liveGpsPulseMarker = null;
 
 function getMakeWebhookUrl() {
-  return (
+  const candidate = (
     window.CONFIG?.MAKE_WEBHOOK_URL ||
     window.AEROROUTE_MAKE_WEBHOOK_URL ||
     ''
   ).trim();
+  if (!candidate || candidate.includes('YOUR_ACTUAL_WEBHOOK_ID') || candidate.includes('YOUR_WEBHOOK_ID_HERE')) {
+    return '';
+  }
+  return candidate;
 }
 
 function updateGeoJsonBadge(count) {
@@ -610,7 +614,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       let savedResult = null;
       try {
         if (typeof API !== 'undefined' && API.saveIncidentGeoJson) {
-          // sendAlert: false prevents sending twice since we invoke sendTelegramIncidentAlert below
           savedResult = await API.saveIncidentGeoJson(target.lat, target.lng, rawType, activeCity, {
             sendAlert: false
           });
@@ -629,7 +632,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       let webhookSent = false;
       let webhookNote = '';
 
-      if (!webhookUrl || webhookUrl.includes('YOUR_WEBHOOK_ID_HERE')) {
+      if (!webhookUrl) {
         webhookNote = '⚠️ Make.com Webhook URL is not set in CONFIG.MAKE_WEBHOOK_URL.';
         console.warn(webhookNote);
       } else if (typeof API !== 'undefined' && typeof API.sendTelegramIncidentAlert === 'function') {
