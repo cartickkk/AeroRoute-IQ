@@ -51,6 +51,14 @@ let selectedOriginPlace = null;
 let selectedDestPlace = null;
 let liveGpsPulseMarker = null;
 
+function getMakeWebhookUrl() {
+  return (
+    window.CONFIG?.MAKE_WEBHOOK_URL ||
+    window.AEROROUTE_MAKE_WEBHOOK_URL ||
+    ''
+  ).trim();
+}
+
 function updateGeoJsonBadge(count) {
   const badge = document.getElementById('geojsonStoreBadge');
   if (badge) {
@@ -490,7 +498,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     await runRouteCalculation();
   });
 
-  // Google Maps / Rapido Live GPS Navigation Start & Stop
   document.getElementById('btnStartNavigation')?.addEventListener('click', () => {
     if (typeof isNavigatingLive !== 'undefined' && isNavigatingLive) {
       if (typeof stopLiveNavigation === 'function') stopLiveNavigation();
@@ -505,7 +512,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  // Sidebar Tabs
   const tabButtons = document.querySelectorAll('.tab-btn');
   const tabPanes = document.querySelectorAll('.tab-pane');
   tabButtons.forEach(btn => {
@@ -524,7 +530,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   });
 
-  // Multi-City Switcher
   const citySelector = document.getElementById('citySelector');
   if (citySelector) {
     citySelector.addEventListener('change', async (e) => {
@@ -532,27 +537,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // Operator Logout
   document.getElementById('btnLogout')?.addEventListener('click', (e) => {
     e.preventDefault();
     window.handleOperatorLogout();
   });
 
-  // Commuter Mode Selector
   document.getElementById('commuterMode')?.addEventListener('change', async () => {
     if (lastComputedRoutes) {
       await runRouteCalculation();
     }
   });
 
-  // Click-to-Route Mode Toggle
   document.getElementById('btnToggleClickRoute')?.addEventListener('click', () => {
     if (typeof toggleClickToRoute === 'function') {
       toggleClickToRoute();
     }
   });
 
-  // Compute Clean Route Button
   const btnCompute = document.getElementById('btnComputeRoutes');
   if (btnCompute) {
     btnCompute.addEventListener('click', async () => {
@@ -569,23 +570,30 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // Incident Pin on Map Button
   document.getElementById('btnPickIncidentLocation')?.addEventListener('click', () => {
     if (typeof toggleIncidentPinMode === 'function') {
       toggleIncidentPinMode();
     }
   });
 
-  // Report Incident Button
+  // Report Incident Button -> Saves GeoJSON + Triggers Make.com -> Telegram Webhook
   const btnReport = document.getElementById('btnReportIncident');
   if (btnReport) {
+    const originalBtnText = btnReport.textContent || 'Broadcast Incident Alert';
+
     btnReport.addEventListener('click', async (e) => {
       e.preventDefault();
-      if (typeof hasPinnedIncidentLocation === 'function' && !hasPinnedIncidentLocation()) return;
+      if (typeof hasPinnedIncidentLocation === 'function' && !hasPinnedIncidentLocation()) {
+        alert('Please pin an incident spot on the map first.');
+        return;
+      }
 
       const activeCity = window.CONFIG?.ACTIVE_CITY || 'bhopal';
-      const target = getTargetIncidentCoords();
-      if (!target) return;
+      const target = typeof getTargetIncidentCoords === 'function' ? getTargetIncidentCoords() : null;
+      if (!target) {
+        alert('No pinned incident coordinates found.');
+        return;
+      }
 
       const select = document.getElementById('incidentType');
       const rawType = select ? select.value : 'Open Municipal Waste Burning';
@@ -600,47 +608,81 @@ document.addEventListener('DOMContentLoaded', async () => {
       btnReport.textContent = 'Deploying Color Zone & Alert...';
 
       let savedResult = null;
-      if (typeof API !== 'undefined' && API.saveIncidentGeoJson) {
-        savedResult = await API.saveIncidentGeoJson(target.lat, target.lng, rawType, activeCity);
-        updateGeoJsonBadge(savedResult.collection.features.length);
-        if (typeof addIncidentGeoJsonFeature === 'function') {
-          addIncidentGeoJsonFeature(savedResult.feature, true);
+      try {
+        if (typeof API !== 'undefined' && API.saveIncidentGeoJson) {
+          // sendAlert: false prevents sending twice since we invoke sendTelegramIncidentAlert below
+          savedResult = await API.saveIncidentGeoJson(target.lat, target.lng, rawType, activeCity, {
+            sendAlert: false
+          });
+          updateGeoJsonBadge(savedResult.collection.features.length);
+          if (typeof addIncidentGeoJsonFeature === 'function') {
+            addIncidentGeoJsonFeature(savedResult.feature, true);
+          }
         }
+      } catch (saveErr) {
+        console.warn('Incident save notice:', saveErr);
       }
 
       recalculateCurrentRouteExposure();
 
-      try {
-        const webhookUrl = window.CONFIG?.MAKE_WEBHOOK_URL;
-        if (!webhookUrl) throw new Error('MAKE_WEBHOOK_URL not configured');
+      const webhookUrl = getMakeWebhookUrl();
+      let webhookSent = false;
+      let webhookNote = '';
 
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2500);
-        const response = await fetch(webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
+      if (!webhookUrl || webhookUrl.includes('YOUR_WEBHOOK_ID_HERE')) {
+        webhookNote = '⚠️ Make.com Webhook URL is not set in CONFIG.MAKE_WEBHOOK_URL.';
+        console.warn(webhookNote);
+      } else if (typeof API !== 'undefined' && typeof API.sendTelegramIncidentAlert === 'function') {
+        const alertRes = await API.sendTelegramIncidentAlert(
+          {
+            id: savedResult?.feature?.id || `inc_${Date.now()}`,
+            city: activeCity,
             incidentType: rawType,
-            broadcastZone: theme.label,
+            zoneLabel: theme.label,
             zoneColor: theme.color,
-            location: locationStr,
-            timestamp: timeStr,
-            geojson: savedResult?.feature || null
-          })
-        });
-        clearTimeout(timeoutId);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        alert(`🚨 Color-Coded Incident Broadcast Sent!\n\nHazard: ${rawType}\nZone Marker: ${theme.label}\nLocation: ${locationStr}`);
-      } catch {
-        alert(`✅ Color-Coded Incident Zone Deployed!\n\nHazard: ${rawType}\nZone Marker: ${theme.label}\nLocation: ${locationStr}\nPersisted in Spatial GeoJSON Store.`);
-      } finally {
-        if (typeof clearIncidentTargetPin === 'function') clearIncidentTargetPin();
+            lat: target.lat,
+            lng: target.lng,
+            radiusMeters: savedResult?.feature?.properties?.radiusMeters || 750,
+            aqiPenalty: savedResult?.feature?.properties?.aqiPenalty || 45,
+            reportedAt: savedResult?.feature?.properties?.reportedAt || new Date().toISOString(),
+            locationText: locationStr,
+            timeText: timeStr
+          },
+          webhookUrl
+        );
+        webhookSent = Boolean(alertRes?.sent);
+        if (!webhookSent) {
+          webhookNote = `⚠️ Telegram webhook did not confirm delivery (${alertRes?.reason || alertRes?.error || 'check webhook URL/scenario'}).`;
+        }
+      }
+
+      if (typeof clearIncidentTargetPin === 'function') {
+        clearIncidentTargetPin();
+      }
+
+      btnReport.disabled = false;
+      btnReport.textContent = originalBtnText;
+
+      if (webhookSent) {
+        alert(
+          `🚨 Color-Coded Incident Broadcast Sent to Make.com / Telegram!\n\n` +
+          `Hazard: ${rawType}\n` +
+          `Zone Marker: ${theme.label}\n` +
+          `Location: ${locationStr}\n` +
+          `Time: ${timeStr}`
+        );
+      } else {
+        alert(
+          `✅ Color-Coded Incident Zone Saved Locally!\n\n` +
+          `Hazard: ${rawType}\n` +
+          `Zone Marker: ${theme.label}\n` +
+          `Location: ${locationStr}\n` +
+          `${webhookNote}`
+        );
       }
     });
   }
 
-  // Export & Clear GeoJSON
   document.getElementById('btnExportGeoJson')?.addEventListener('click', () => {
     if (typeof API === 'undefined' || !API.getLocalGeoJsonCollection) return;
     const collection = API.getLocalGeoJsonCollection();
@@ -662,7 +704,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     recalculateCurrentRouteExposure();
   });
 
-  // Eco-Buffer Toggle & Simulator
   document.getElementById('toggleGreenBuffers')?.addEventListener('change', (e) => {
     if (typeof renderGreenBuffers === 'function') renderGreenBuffers(e.target.checked);
     const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
@@ -680,7 +721,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (typeof resetSimulatedEcoBuffers === 'function') resetSimulatedEcoBuffers();
   });
 
-  // 3-Hour Forecast Slider
   const slider = document.getElementById('timeForecastSlider');
   const sliderLabel = document.getElementById('forecastHourLabel');
   if (slider && sliderLabel) {
@@ -693,7 +733,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // Hydrate Stored Incidents + Live Telemetry + Initial Route
   try {
     if (typeof API !== 'undefined' && API.loadStoredIncidentsGeoJson) {
       const storedCollection = await API.loadStoredIncidentsGeoJson();

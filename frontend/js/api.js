@@ -1,5 +1,10 @@
 const GEOJSON_STORAGE_KEY = 'aeroroute_incidents_geojson_v1';
 
+// Replace with your Make.com Custom Webhook URL (or set window.AEROROUTE_MAKE_WEBHOOK_URL in config.js)
+const MAKE_WEBHOOK_URL =
+  window.AEROROUTE_MAKE_WEBHOOK_URL ||
+  'https://hook.eu1.make.com/YOUR_WEBHOOK_ID_HERE';
+
 const INCIDENT_COLOR_MAP = {
   'Open Municipal Waste Burning': { color: '#f97316', label: 'Orange Broadcast Zone' },
   'Uncovered Construction Dust Plume': { color: '#eab308', label: 'Amber Broadcast Zone' },
@@ -134,7 +139,6 @@ const API = {
 
   getDiurnalRushFactor(hourOffset = 0) {
     const hr = (new Date().getHours() + hourOffset) % 24;
-    // Morning (8-10h) and evening (18-21h) traffic/emission peaks
     if ((hr >= 8 && hr <= 10) || (hr >= 18 && hr <= 21)) return 1.14;
     if (hr >= 12 && hr <= 16) return 0.92;
     if (hr >= 1 && hr <= 5) return 0.84;
@@ -186,7 +190,6 @@ const API = {
           const tIdx = Math.min((locAir.us_aqi?.length || 1) - 1, locIdx + hrOffset);
           const locRegionalAqi = Number(locAir.us_aqi?.[tIdx] ?? baseRegionalAqi);
           const windSpd = hourlyWinds[hrOffset]?.speedKmh ?? 14;
-          // Higher wind dilutes local accumulation slightly; calm wind concentrates it
           const ventilationFactor = Math.max(0.82, Math.min(1.12, 14 / Math.max(6, windSpd)));
           const rushFactor = this.getDiurnalRushFactor(hrOffset);
 
@@ -195,7 +198,6 @@ const API = {
             return Math.max(28, Math.min(110, Math.round(cleanBlended * ventilationFactor)));
           }
 
-          // Anchor 60% to site emission profile, 40% to live regional AQI scale
           const regionalRatio = Math.max(0.65, Math.min(1.5, locRegionalAqi / 110));
           const blended = spot.aqi * (0.62 + 0.38 * regionalRatio) * ventilationFactor * rushFactor;
           return Math.max(55, Math.min(420, Math.round(blended)));
@@ -276,12 +278,61 @@ const API = {
     };
   },
 
-  async saveIncidentGeoJson(lat, lng, incidentType, cityKey = 'bhopal') {
+  async sendTelegramIncidentAlert(payload, webhookUrl = MAKE_WEBHOOK_URL) {
+    if (!webhookUrl || webhookUrl.includes('YOUR_WEBHOOK_ID_HERE')) {
+      console.warn('Make.com webhook URL is not configured yet.');
+      return { sent: false, reason: 'missing_webhook_url' };
+    }
+
+    const body = JSON.stringify({
+      source: 'AeroRoute IQ',
+      incident_id: payload.id || `inc_${Date.now()}`,
+      city: payload.city || 'bhopal',
+      incident_type: payload.incidentType || 'Pollution Spike',
+      zone_label: payload.zoneLabel || 'Broadcast Zone',
+      zone_color: payload.zoneColor || '#f97316',
+      latitude: payload.lat,
+      longitude: payload.lng,
+      radius_meters: payload.radiusMeters || 750,
+      aqi_penalty: payload.aqiPenalty || 45,
+      reported_at: payload.reportedAt || new Date().toISOString(),
+      message: `🚨 AeroRoute IQ Alert (${(payload.city || 'bhopal').toUpperCase()}): ${payload.incidentType} at ${Number(payload.lat).toFixed(5)}, ${Number(payload.lng).toFixed(5)} (${payload.zoneLabel})`
+    });
+
+    try {
+      const res = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(6000)
+      });
+      return { sent: res.ok, status: res.status };
+    } catch (corsOrNetErr) {
+      // Fallback for endpoints/environments that block reading CORS responses
+      try {
+        await fetch(webhookUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+          body,
+          signal: AbortSignal.timeout(6000)
+        });
+        return { sent: true, mode: 'no-cors' };
+      } catch (err) {
+        console.warn('Make.com webhook delivery failed:', err?.message || corsOrNetErr?.message);
+        return { sent: false, error: err?.message || corsOrNetErr?.message };
+      }
+    }
+  },
+
+  async saveIncidentGeoJson(lat, lng, incidentType, cityKey = 'bhopal', extraOptions = {}) {
     const theme = this.getIncidentTheme(incidentType);
+    const reportedAt = new Date().toISOString();
+    const id = `inc_${Date.now()}`;
 
     const feature = {
       type: 'Feature',
-      id: `inc_${Date.now()}`,
+      id,
       geometry: {
         type: 'Point',
         coordinates: [Number(lng.toFixed(6)), Number(lat.toFixed(6))]
@@ -293,34 +344,57 @@ const API = {
         city: cityKey,
         aqiPenalty: 45,
         radiusMeters: 750,
-        reportedAt: new Date().toISOString()
+        reportedAt
       }
     };
 
     const collection = this.getLocalGeoJsonCollection();
     collection.features.push(feature);
-    collection.metadata.generatedAt = new Date().toISOString();
+    collection.metadata.generatedAt = reportedAt;
     localStorage.setItem(GEOJSON_STORAGE_KEY, JSON.stringify(collection));
 
+    // 1. Optional Supabase sync (isolated so 404/network errors never block Telegram alerts)
     let syncedToSupabase = false;
     const client = window.supabaseClient;
     if (client && typeof client.from === 'function') {
-      Promise.resolve()
-        .then(() =>
-          client.from('spatial_incidents').insert([{
-            incident_id: feature.id,
-            city: cityKey,
-            incident_type: incidentType,
-            latitude: lat,
-            longitude: lng,
-            geojson: feature,
-            created_at: feature.properties.reportedAt
-          }])
-        )
-        .catch(() => {});
+      try {
+        const { error } = await client.from('spatial_incidents').insert([{
+          incident_id: feature.id,
+          city: cityKey,
+          incident_type: incidentType,
+          latitude: lat,
+          longitude: lng,
+          geojson: feature,
+          created_at: reportedAt
+        }]);
+        syncedToSupabase = !error;
+      } catch {
+        syncedToSupabase = false;
+      }
     }
 
-    return { feature, collection, syncedToSupabase };
+    // 2. Always trigger Make.com -> Telegram webhook independently
+    let alertedTelegram = false;
+    if (extraOptions.sendAlert !== false) {
+      const alertResult = await this.sendTelegramIncidentAlert(
+        {
+          id,
+          city: cityKey,
+          incidentType,
+          zoneLabel: theme.label,
+          zoneColor: theme.color,
+          lat,
+          lng,
+          radiusMeters: feature.properties.radiusMeters,
+          aqiPenalty: feature.properties.aqiPenalty,
+          reportedAt
+        },
+        extraOptions.webhookUrl
+      );
+      alertedTelegram = Boolean(alertResult?.sent);
+    }
+
+    return { feature, collection, syncedToSupabase, alertedTelegram };
   },
 
   async loadStoredIncidentsGeoJson() {
@@ -490,7 +564,7 @@ const API = {
     const green = pool.sort((a, b) => (a.inhaledUg - b.inhaledUg) || (a.meanAqi - b.meanAqi))[0] || { ...shortest };
     return { fastest, green, graphSource: 'OSRM_CLIENT_DUAL_SOLVER' };
   },
-  
+
   async buildDynamicCorridorsFromCoords(originCoords, destCoords, commuterMode = 'pedestrian') {
     const activeCity = window.CONFIG?.ACTIVE_CITY || 'bhopal';
     const currentHr = parseInt(document.getElementById('timeForecastSlider')?.value || '0', 10);
